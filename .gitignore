@@ -1,2 +1,9 @@
 __pycache__/
 *.pyc
+
+# Arduino / embedded build artifacts
+build/
+*.elf
+*.bin
+*.hex
+*.map
