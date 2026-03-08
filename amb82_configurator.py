@@ -100,7 +100,7 @@ class Amb82ConfiguratorApp:
         self.config_vars: dict[str, tk.StringVar] = {
             key: tk.StringVar(value=value) for key, value in DEFAULT_CONFIG_VALUES.items()
         }
-        self.sd_entries: list[str] = []
+        self.sd_entries: list[tuple[str, bool]] = []
         self.connected = False
 
         self._build_ui()
@@ -234,12 +234,21 @@ class Amb82ConfiguratorApp:
             cleaned = cleaned.replace("//", "/")
         return cleaned
 
-    def _parse_dir_entries(self, response_text: str) -> list[str]:
+    def _parse_dir_entries(self, response_text: str) -> list[tuple[str, bool]]:
         if "\x00" in response_text:
             items = [item.strip() for item in response_text.split("\x00") if item.strip()]
         else:
             items = [line.strip() for line in response_text.splitlines() if line.strip()]
-        return items
+        parsed_items: list[tuple[str, bool]] = []
+        for item in items:
+            if item.startswith("D:"):
+                parsed_items.append((item[2:].strip().rstrip("/\\"), True))
+            elif item.startswith("F:"):
+                parsed_items.append((item[2:].strip().rstrip("/\\"), False))
+            else:
+                clean_item = item.strip().rstrip("/\\")
+                parsed_items.append((clean_item, self._looks_like_directory_entry(item)))
+        return parsed_items
 
     def _is_directory_entry(self, name: str) -> bool:
         return name.endswith("/") or name.endswith("\\")
@@ -263,11 +272,11 @@ class Amb82ConfiguratorApp:
 
     def _refresh_sd_listbox(self) -> None:
         self.sd_listbox.delete(0, tk.END)
-        for item in self.sd_entries:
-            if self._looks_like_directory_entry(item):
-                display = "[DIR] " + item.rstrip("/\\")
+        for name, is_directory in self.sd_entries:
+            if is_directory:
+                display = "[DIR] " + name
             else:
-                display = "[FILE] " + item
+                display = "[FILE] " + name
             self.sd_listbox.insert(tk.END, display)
 
     def _parse_config_response(self, response_text: str) -> dict[str, str]:
@@ -562,10 +571,7 @@ class Amb82ConfiguratorApp:
             self._set_status("SD Open", "FAILED", "invalid selection")
             return
 
-        selected_name = self.sd_entries[index]
-
-        clicked_label = self.sd_listbox.get(index)
-        is_directory = clicked_label.startswith("[DIR] ") or self._looks_like_directory_entry(selected_name)
+        selected_name, is_directory = self.sd_entries[index]
         if not is_directory:
             self._set_status("SD Open", "PASS", f"file selected: {selected_name}")
             return

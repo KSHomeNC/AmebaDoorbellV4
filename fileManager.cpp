@@ -65,32 +65,95 @@ String getRootPath(){
   return String(detectedRoot);
 }
 
+static bool isDirectoryEntryPath(const String& parentPath, const String& entryName) {
+  if (entryName.endsWith("/") || entryName.endsWith("\\")) {
+    return true;
+  }
+
+  String cleanName = entryName;
+  cleanName.trim();
+  if (cleanName.length() == 0) {
+    return false;
+  }
+
+  int dotIndex = cleanName.lastIndexOf('.');
+  if (dotIndex <= 0 || dotIndex == (cleanName.length() - 1)) {
+    return true;
+  }
+
+  char probeBuf[64];
+  memset(probeBuf, 0, sizeof(probeBuf));
+  String probePath = parentPath;
+  if (!probePath.endsWith("/")) {
+    probePath += "/";
+  }
+  probePath += cleanName;
+  fs.readDir((char*)probePath.c_str(), probeBuf, sizeof(probeBuf));
+  if (probeBuf[0] != '\0') {
+    return true;
+  }
+
+  return false;
+}
+
 // return the read buffer size
 int getDirList(String path, char *rxList, int size){
   char *p =0;
-  char *q =0;
   String dirPath = String(fs.getRootPath())+path;
+  const int rawBufSize = 512;
+  char rawBuf[rawBufSize];
+  int rawReadSize = size;
+
+  if (rawReadSize > rawBufSize) {
+    rawReadSize = rawBufSize;
+  }
+  if (rawReadSize <= 0) {
+    return 0;
+  }
 
   /* list root directory and put results in buf */
   memset(rxList, 0, size);
-  fs.readDir((char*)dirPath.c_str(), rxList, size);
+  memset(rawBuf, 0, rawBufSize);
+  fs.readDir((char*)dirPath.c_str(), rawBuf, rawReadSize);
 
   Serial.print("Files under");
   Serial.print( dirPath);
   Serial.println(":\r\n");  
   /* the filenames are separated with '\0', so we scan one by one */
-  
-  p = rxList;
-  q=p;
-  int strLen = strlen(p);
-  while ( strLen> 0) {
-    Serial.println(p);
-    p += strlen(p) + 1;
-    strLen = strlen(p);
+
+  p = rawBuf;
+  int outLen = 0;
+  int usedRaw = 0;
+  while (*p != '\0' && usedRaw < rawReadSize) {
+    String entryName = String(p);
+    entryName.trim();
+    if (entryName.length() > 0) {
+      bool isDir = isDirectoryEntryPath(dirPath, entryName);
+      String cleanName = entryName;
+      while (cleanName.endsWith("/") || cleanName.endsWith("\\")) {
+        cleanName.remove(cleanName.length() - 1);
+      }
+
+      String typedEntry = String(isDir ? "D:" : "F:") + cleanName;
+      int needed = typedEntry.length() + 1;
+      if ((outLen + needed) > size) {
+        break;
+      }
+
+      memcpy(&rxList[outLen], typedEntry.c_str(), typedEntry.length());
+      outLen += typedEntry.length();
+      rxList[outLen++] = '\0';
+
+      Serial.println(typedEntry);
+    }
+
+    int step = strlen(p) + 1;
+    p += step;
+    usedRaw += step;
   }
   Serial.print("buffer len of dir list =  ");
-  Serial.println(p-q);    
-  return p-q; // return the length of the read buffer
+  Serial.println(outLen);
+  return outLen; // return the length of the typed buffer
 }
 bool isFileAvailable(String filename)
 {
