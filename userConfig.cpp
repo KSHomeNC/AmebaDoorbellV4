@@ -68,31 +68,13 @@ static void enforceStringTerminators(UserConfig& config)
   config.mqtt.willMessage[sizeof(config.mqtt.willMessage) - 1] = '\0';
   config.mqtt.initWillMessage[sizeof(config.mqtt.initWillMessage) - 1] = '\0';
 
-  config.mqtt.topics.bell[sizeof(config.mqtt.topics.bell) - 1] = '\0';
-  config.mqtt.topics.personUnknown[sizeof(config.mqtt.topics.personUnknown) - 1] = '\0';
-  config.mqtt.topics.personKnown[sizeof(config.mqtt.topics.personKnown) - 1] = '\0';
+  config.mqtt.topics.pubBell[sizeof(config.mqtt.topics.pubBell) - 1] = '\0';
   config.mqtt.topics.subPlayRtsp[sizeof(config.mqtt.topics.subPlayRtsp) - 1] = '\0';
   config.mqtt.topics.pubPlayRtspStart[sizeof(config.mqtt.topics.pubPlayRtspStart) - 1] = '\0';
   config.mqtt.topics.subPlayRtspStop[sizeof(config.mqtt.topics.subPlayRtspStop) - 1] = '\0';
   config.mqtt.topics.pubPlayRtspStopAck[sizeof(config.mqtt.topics.pubPlayRtspStopAck) - 1] = '\0';
   config.mqtt.topics.subDoorbellAck[sizeof(config.mqtt.topics.subDoorbellAck) - 1] = '\0';
   config.mqtt.topics.willTopic[sizeof(config.mqtt.topics.willTopic) - 1] = '\0';
-}
-
-static bool normalizeTopicField(char* destination, size_t destinationSize, const char* hostName)
-{
-  String normalized = normalizeTopicSuffix(boundedString(destination, destinationSize), hostName);
-  if (normalized.length() >= destinationSize) {
-    normalized = normalized.substring(0, destinationSize - 1);
-  }
-
-  if (boundedString(destination, destinationSize) == normalized) {
-    return false;
-  }
-
-  strncpy(destination, normalized.c_str(), destinationSize - 1);
-  destination[destinationSize - 1] = '\0';
-  return true;
 }
 
 struct UserConfigFlashBlob {
@@ -204,17 +186,15 @@ void UserConfigService::setDefaultUserConfig()
   currentConfig.mqtt.port = 1883;
   safeCopy(currentConfig.mqtt.clientId, sizeof(currentConfig.mqtt.clientId), "Advance doorbell_1");
   safeCopy(currentConfig.mqtt.willMessage, sizeof(currentConfig.mqtt.willMessage), "offline");
-  safeCopy(currentConfig.mqtt.initWillMessage, sizeof(currentConfig.mqtt.initWillMessage), "");
+  safeCopy(currentConfig.mqtt.initWillMessage, sizeof(currentConfig.mqtt.initWillMessage), "online");
 
-  safeCopy(currentConfig.mqtt.topics.bell, sizeof(currentConfig.mqtt.topics.bell), "pcbtest/live");
-  safeCopy(currentConfig.mqtt.topics.personUnknown, sizeof(currentConfig.mqtt.topics.personUnknown), "pcbtest/unknown");
-  safeCopy(currentConfig.mqtt.topics.personKnown, sizeof(currentConfig.mqtt.topics.personKnown), "pcbtest/known");
-  safeCopy(currentConfig.mqtt.topics.subPlayRtsp, sizeof(currentConfig.mqtt.topics.subPlayRtsp), "pcbtest/rtsp");
-  safeCopy(currentConfig.mqtt.topics.pubPlayRtspStart, sizeof(currentConfig.mqtt.topics.pubPlayRtspStart), "pcbtest/start");
-  safeCopy(currentConfig.mqtt.topics.subPlayRtspStop, sizeof(currentConfig.mqtt.topics.subPlayRtspStop), "pcbtest/stop");
-  safeCopy(currentConfig.mqtt.topics.pubPlayRtspStopAck, sizeof(currentConfig.mqtt.topics.pubPlayRtspStopAck), "pcbtest/stop_Ack");
-  safeCopy(currentConfig.mqtt.topics.subDoorbellAck, sizeof(currentConfig.mqtt.topics.subDoorbellAck), "pcbtest/doorbell_Ack");
-  safeCopy(currentConfig.mqtt.topics.willTopic, sizeof(currentConfig.mqtt.topics.willTopic), "pcbtest/cnx/status");
+  safeCopy(currentConfig.mqtt.topics.pubBell, sizeof(currentConfig.mqtt.topics.pubBell), "ringbell");
+  safeCopy(currentConfig.mqtt.topics.subPlayRtsp, sizeof(currentConfig.mqtt.topics.subPlayRtsp), "rtsp_start");
+  safeCopy(currentConfig.mqtt.topics.pubPlayRtspStart, sizeof(currentConfig.mqtt.topics.pubPlayRtspStart), "rtsp_started");
+  safeCopy(currentConfig.mqtt.topics.subPlayRtspStop, sizeof(currentConfig.mqtt.topics.subPlayRtspStop), "rtsp_stop");
+  safeCopy(currentConfig.mqtt.topics.pubPlayRtspStopAck, sizeof(currentConfig.mqtt.topics.pubPlayRtspStopAck), "stop_Ack");
+  safeCopy(currentConfig.mqtt.topics.subDoorbellAck, sizeof(currentConfig.mqtt.topics.subDoorbellAck), "ringbell_Ack");
+  safeCopy(currentConfig.mqtt.topics.willTopic, sizeof(currentConfig.mqtt.topics.willTopic), "cnx/status");
 }
 
 bool UserConfigService::setKeyValue(const String& key, const String& value)
@@ -257,17 +237,7 @@ bool UserConfigService::setKeyValue(const String& key, const String& value)
   }
   if (key == "topic.bell") {
     String normalized = normalizeTopicSuffix(value, currentConfig.network.hostName);
-    safeCopy(currentConfig.mqtt.topics.bell, sizeof(currentConfig.mqtt.topics.bell), normalized.c_str());
-    return true;
-  }
-  if (key == "topic.unknown") {
-    String normalized = normalizeTopicSuffix(value, currentConfig.network.hostName);
-    safeCopy(currentConfig.mqtt.topics.personUnknown, sizeof(currentConfig.mqtt.topics.personUnknown), normalized.c_str());
-    return true;
-  }
-  if (key == "topic.known") {
-    String normalized = normalizeTopicSuffix(value, currentConfig.network.hostName);
-    safeCopy(currentConfig.mqtt.topics.personKnown, sizeof(currentConfig.mqtt.topics.personKnown), normalized.c_str());
+    safeCopy(currentConfig.mqtt.topics.pubBell, sizeof(currentConfig.mqtt.topics.pubBell), normalized.c_str());
     return true;
   }
   if (key == "topic.sub_rtsp") {
@@ -363,9 +333,7 @@ String UserConfigService::getConfigAsText(const char* mqttClientOverride) const
   text += "mqtt.client=" + clientId + ";";
   text += "mqtt.willmsg=" + boundedString(currentConfig.mqtt.willMessage, sizeof(currentConfig.mqtt.willMessage)) + ";";
   text += "mqtt.initmsg=" + boundedString(currentConfig.mqtt.initWillMessage, sizeof(currentConfig.mqtt.initWillMessage)) + ";";
-  text += "topic.bell=" + boundedString(currentConfig.mqtt.topics.bell, sizeof(currentConfig.mqtt.topics.bell)) + ";";
-  text += "topic.unknown=" + boundedString(currentConfig.mqtt.topics.personUnknown, sizeof(currentConfig.mqtt.topics.personUnknown)) + ";";
-  text += "topic.known=" + boundedString(currentConfig.mqtt.topics.personKnown, sizeof(currentConfig.mqtt.topics.personKnown)) + ";";
+  text += "topic.bell=" + boundedString(currentConfig.mqtt.topics.pubBell, sizeof(currentConfig.mqtt.topics.pubBell)) + ";";
   text += "topic.sub_rtsp=" + boundedString(currentConfig.mqtt.topics.subPlayRtsp, sizeof(currentConfig.mqtt.topics.subPlayRtsp)) + ";";
   text += "topic.pub_rtsp_start=" + boundedString(currentConfig.mqtt.topics.pubPlayRtspStart, sizeof(currentConfig.mqtt.topics.pubPlayRtspStart)) + ";";
   text += "topic.sub_rtsp_stop=" + boundedString(currentConfig.mqtt.topics.subPlayRtspStop, sizeof(currentConfig.mqtt.topics.subPlayRtspStop)) + ";";
@@ -380,9 +348,10 @@ bool UserConfigService::updateFromKvText(const String& keyValueText)
 {
   String source = keyValueText;
   int start = 0;
+  int sourceLength = (int)source.length();
   bool hasUpdates = false;
 
-  while (start < source.length()) {
+  while (start < sourceLength) {
     int end = source.indexOf(';', start);
     if (end < 0) {
       end = source.length();
@@ -392,7 +361,8 @@ bool UserConfigService::updateFromKvText(const String& keyValueText)
     token.trim();
     if (token.length() > 0) {
       int separator = token.indexOf('=');
-      if (separator <= 0 || separator >= (token.length() - 1)) {
+      int tokenLength = (int)token.length();
+      if (separator <= 0 || separator >= (tokenLength - 1)) {
         return false;
       }
 

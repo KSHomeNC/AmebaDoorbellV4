@@ -4,6 +4,7 @@
 
 void fsBegin();
 int fileRead(String fname, unsigned char* buff, int size);
+int fileReadChunk(String fname, uint32_t offset, unsigned char* buff, int size);
 int fileWrite( String fname, unsigned char* buff, int len);
 bool fileRemove( String fname);
 String getRootPath();

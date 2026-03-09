@@ -4,7 +4,7 @@
 #include <Arduino.h>
 
 #define USER_CONFIG_MAGIC 0xA4DB2026UL
-#define USER_CONFIG_VERSION 2
+#define USER_CONFIG_VERSION 3
 
 #ifndef USER_CONFIG_FLASH_BASE
 #define USER_CONFIG_FLASH_BASE 0xFDF000
@@ -25,9 +25,7 @@ struct NetworkUserConfig {
 };
 
 struct MqttTopicUserConfig {
-  char bell[64];
-  char personUnknown[64];
-  char personKnown[64];
+  char pubBell[64];
   char subPlayRtsp[64];
   char pubPlayRtspStart[64];
   char subPlayRtspStop[64];

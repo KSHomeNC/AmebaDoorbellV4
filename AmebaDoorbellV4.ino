@@ -282,6 +282,8 @@ void loop() {
 char dirBuff[512];
 #define FILE_RD_BUF_SIZE 10 //1024*1024 just before fixing the FREAD function for multiple send
 unsigned char fileRedBuf[FILE_RD_BUF_SIZE];
+#define FILE_RD_CHUNK_SIZE 1024
+unsigned char fileReadChunkBuf[FILE_RD_CHUNK_SIZE];
 
 void consoleCommandHandler(String input){
  
@@ -325,13 +327,38 @@ void consoleCommandHandler(String input){
     int len= getDirList(path, &dirBuff[0], 512);    
     consolenet.sendResponse(&dirBuff[0], len);    
   }
+  else if(input.startsWith(String("FREADR="))){
+    String payload = input.substring(7);
+    int sep1 = payload.indexOf('|');
+    int sep2 = payload.indexOf('|', sep1 + 1);
+    if (sep1 <= 0 || sep2 <= (sep1 + 1)) {
+      consolenet.sendResponse("NOK", 3);
+      return;
+    }
+
+    String fName = payload.substring(0, sep1);
+    long offset = payload.substring(sep1 + 1, sep2).toInt();
+    long reqSize = payload.substring(sep2 + 1).toInt();
+
+    if (offset < 0 || reqSize <= 0 || reqSize > FILE_RD_CHUNK_SIZE) {
+      consolenet.sendResponse("NOK", 3);
+      return;
+    }
+
+    int chunkLen = fileReadChunk(fName, (uint32_t)offset, fileReadChunkBuf, (int)reqSize);
+    if (chunkLen < 0) {
+      consolenet.sendResponse("NOK", 3);
+      return;
+    }
+    consolenet.sendResponse((char*)fileReadChunkBuf, chunkLen);
+  }
   else if(input.startsWith(String("FREAD"))){
     String fName = input.substring(6);
     Serial.print("File Name = ");
     Serial.println(fName);
     int fileLen = fileRead(fName, fileRedBuf, FILE_RD_BUF_SIZE);
     consolenet.sendResponse((char*)fileRedBuf, fileLen);    
-  }  
+  }
   else if(input.startsWith(String("FREMOVE"))){
     String fName = input.substring(8);
     Serial.print("File Name = ");

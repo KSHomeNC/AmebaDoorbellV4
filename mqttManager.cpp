@@ -13,11 +13,7 @@ static void logMqttTopics(const UserConfig& config)
   Serial.println("MQTT Topic Map:");
 
   Serial.print("  PUB bell           : ");
-  Serial.println(config.mqtt.topics.bell);
-  Serial.print("  PUB personUnknown  : ");
-  Serial.println(config.mqtt.topics.personUnknown);
-  Serial.print("  PUB personKnown    : ");
-  Serial.println(config.mqtt.topics.personKnown);
+  Serial.println(config.mqtt.topics.pubBell);
   Serial.print("  PUB rtspStart      : ");
   Serial.println(config.mqtt.topics.pubPlayRtspStart);
   Serial.print("  PUB rtspStopAck    : ");
@@ -167,9 +163,7 @@ void MQTTManager::buildPrefixedTopic(char* destination, size_t destinationSize, 
 void MQTTManager::applyHostPrefixToAllTopics() {
   const char* hostName = runtimeConfig.network.hostName;
 
-  buildPrefixedTopic(runtimeConfig.mqtt.topics.bell, sizeof(runtimeConfig.mqtt.topics.bell), hostName, runtimeConfig.mqtt.topics.bell);
-  buildPrefixedTopic(runtimeConfig.mqtt.topics.personUnknown, sizeof(runtimeConfig.mqtt.topics.personUnknown), hostName, runtimeConfig.mqtt.topics.personUnknown);
-  buildPrefixedTopic(runtimeConfig.mqtt.topics.personKnown, sizeof(runtimeConfig.mqtt.topics.personKnown), hostName, runtimeConfig.mqtt.topics.personKnown);
+  buildPrefixedTopic(runtimeConfig.mqtt.topics.pubBell, sizeof(runtimeConfig.mqtt.topics.pubBell), hostName, runtimeConfig.mqtt.topics.pubBell);
   buildPrefixedTopic(runtimeConfig.mqtt.topics.subPlayRtsp, sizeof(runtimeConfig.mqtt.topics.subPlayRtsp), hostName, runtimeConfig.mqtt.topics.subPlayRtsp);
   buildPrefixedTopic(runtimeConfig.mqtt.topics.pubPlayRtspStart, sizeof(runtimeConfig.mqtt.topics.pubPlayRtspStart), hostName, runtimeConfig.mqtt.topics.pubPlayRtspStart);
   buildPrefixedTopic(runtimeConfig.mqtt.topics.subPlayRtspStop, sizeof(runtimeConfig.mqtt.topics.subPlayRtspStop), hostName, runtimeConfig.mqtt.topics.subPlayRtspStop);
@@ -266,12 +260,7 @@ bool MQTTManager::publishMessage(PUB_TOPIC_TYPE topic, const char* message, uint
   }
   Serial.print("mqtt QoS level");
   Serial.println(client.setPublishQos(qos));
-  const char* pubTopic = runtimeConfig.mqtt.topics.bell;
-  if (topic == PUB_TOPIC_PERSON_UNKNOWN) {
-    pubTopic = runtimeConfig.mqtt.topics.personUnknown;
-  } else if (topic == PUB_TOPIC_PERSON_KNOWN) {
-    pubTopic = runtimeConfig.mqtt.topics.personKnown;
-  }
+  const char* pubTopic = runtimeConfig.mqtt.topics.pubBell;
 
 #if MQTT_PUBSUB_LOGS_ENABLE
   Serial.print("Publishing message on topic: ");

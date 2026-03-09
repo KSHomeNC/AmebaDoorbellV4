@@ -44,6 +44,37 @@ int fileRead(String fname, unsigned char* buff, int size){
   return len;
 }
 
+int fileReadChunk(String fname, uint32_t offset, unsigned char* buff, int size){
+  if (!fs.status() || buff == nullptr || size <= 0) {
+    return -1;
+  }
+
+  File file = fs.open(rootPath + fname);
+  if (!file) {
+    return -1;
+  }
+
+  uint32_t skipped = 0;
+  unsigned char skipBuf[64];
+  while (skipped < offset) {
+    uint32_t remaining = offset - skipped;
+    int readSize = (remaining > sizeof(skipBuf)) ? (int)sizeof(skipBuf) : (int)remaining;
+    int consumed = file.read((void*)skipBuf, readSize);
+    if (consumed <= 0) {
+      file.close();
+      return 0;
+    }
+    skipped += (uint32_t)consumed;
+  }
+
+  int len = file.read((void*)buff, size);
+  file.close();
+  if (len < 0) {
+    return -1;
+  }
+  return len;
+}
+
 int fileWrite( String fname, unsigned char* buff, int size){
   int len =0;
 
@@ -134,7 +165,25 @@ int getDirList(String path, char *rxList, int size){
         cleanName.remove(cleanName.length() - 1);
       }
 
-      String typedEntry = String(isDir ? "D:" : "F:") + cleanName;
+      String typedEntry;
+      if (isDir) {
+        typedEntry = String("D:") + cleanName;
+      } else {
+        String filePath = dirPath;
+        if (!filePath.endsWith("/")) {
+          filePath += "/";
+        }
+        filePath += cleanName;
+
+        uint32_t fileSize = 0;
+        File file = fs.open(filePath);
+        if (file) {
+          fileSize = (uint32_t)file.size();
+          file.close();
+        }
+
+        typedEntry = String("F:") + cleanName + "|" + String(fileSize);
+      }
       int needed = typedEntry.length() + 1;
       if ((outLen + needed) > size) {
         break;

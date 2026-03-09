@@ -32,8 +32,6 @@ Supported keys:
 - `mqtt.willmsg`
 - `mqtt.initmsg`
 - `topic.bell`
-- `topic.unknown`
-- `topic.known`
 - `topic.sub_rtsp`
 - `topic.pub_rtsp_start`
 - `topic.sub_rtsp_stop`
@@ -47,13 +45,13 @@ A desktop utility is available at [amb82_configurator.py](amb82_configurator.py)
 
 ### Features
 
-- Grouped configuration fields for WiFi, MQTT, and Topics.
+- Grouped configuration fields for WiFi, MQTT, and `Pub/Sub Category`.
 - Topic fields are suffix-only; firmware auto-prefixes as `/<HostName>/<topic>` using `wifi.host`.
-- Configurable network timeout and retry count for unstable Wi-Fi links.
-- `Connect` button sends `CFGREAD` and loads current board config.
-- `Update` button sends `CFGWRITE=<...>` to save config to flash.
-- `Clear` button clears the textbox.
-- `Close` button exits the tool.
+- Fixed TCP client settings in tool (constants): port `4505`, timeout `5s`, retries `2`.
+- Connect-gated actions: only `Connect`, `Export Log`, `Close` enabled initially.
+- `Pub List` and `Sub List` are independent multi-select checkboxes.
+- SD explorer shows file sizes next to file names.
+- Double-click on SD file previews image/video (OpenCV; Windows default app fallback if OpenCV GUI backend is unavailable).
 
 ### Run
 
@@ -77,9 +75,18 @@ run_configurator.bat
 
 ### Usage
 
-1. Enter board IP and keep UDP port `4505` (default from `consoleNet`).
-2. Set `Timeout (s)` and `Retries` if needed.
-3. Click `Connect` to read existing configuration.
-4. Edit configuration in the grouped fields.
-	- For topic fields, enter only suffix names (no hostname prefix).
-5. Click `Update` to write and persist settings.
+1. Enter board IP.
+2. Click `Connect` to read existing configuration and enable dependent actions.
+3. Edit configuration in WiFi/MQTT fields.
+4. Select desired topics from `Pub List` and `Sub List` checkboxes.
+5. Click `Read Config` to refresh or `Update` to write and persist settings.
+6. Use SD Explorer to browse files; double-click a file to preview.
+
+### SD preview notes
+
+- Firmware supports chunked file reads via `FREADR=<path>|<offset>|<size>`.
+- Python preview dependencies:
+
+```powershell
+pip install opencv-python numpy
+```

@@ -12,8 +12,6 @@
 
 typedef enum{
   PUB_TOPIC_BELL,
-  PUB_TOPIC_PERSON_UNKNOWN,
-  PUB_TOPIC_PERSON_KNOWN,
 }PUB_TOPIC_TYPE;
 
 class MQTTManager {
