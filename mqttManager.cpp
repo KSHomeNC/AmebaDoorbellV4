@@ -35,15 +35,27 @@ void mqttCallback(char* topic, byte* payload, unsigned int length)
 }
 void MQTTManager :: handleStartMessage(const char* message)
 {
-    char buff[64];
+  char buff[96] = {0};
 
     String link = getRstpLink();
-    link.toCharArray(buff, 64);
+  link.toCharArray(buff, sizeof(buff));
 #if MQTT_PUBSUB_LOGS_ENABLE
-  Serial.print("Publishing RTSP start on topic: ");
+  Serial.print("Publishing RTSP Start Ack on topic: ");
   Serial.println(runtimeConfig.mqtt.topics.pubPlayRtspStart);
 #endif
-    client.publish(runtimeConfig.mqtt.topics.pubPlayRtspStart, buff, 1);
+    bool published = client.publish(runtimeConfig.mqtt.topics.pubPlayRtspStart, buff, false);
+    if (!published) {
+      Serial.println("RTSP Start Ack publish failed");
+    } else {
+      Serial.println("RTSP Start Ack publish queued");
+    }
+
+    unsigned long flushStart = millis();
+    while (millis() - flushStart < 300) {
+      client.loop();
+      delay(10);
+    }
+
     cameraReStart();
 
   
@@ -55,7 +67,7 @@ void MQTTManager :: handleRTSPStop(const char* message)
   Serial.print("Publishing RTSP stop ACK on topic: ");
   Serial.println(runtimeConfig.mqtt.topics.pubPlayRtspStopAck);
 #endif
-  client.publish(runtimeConfig.mqtt.topics.pubPlayRtspStopAck, "Stoped", 1);  
+  client.publish(runtimeConfig.mqtt.topics.pubPlayRtspStopAck, "Stoped", false);  
     triggeredWD(5000); // 1 Sec give sometime to delivered the message before reboot.
    
 }

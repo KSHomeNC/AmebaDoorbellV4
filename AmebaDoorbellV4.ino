@@ -386,8 +386,9 @@ void consoleCommandHandler(String input){
 String getRstpLink()
 {
     IPAddress ip = WiFi.localIP();
-    
-    rstpLink = "rtsp://" + String(ip.get_address()) + ":" +String(rtsp.getPort());
+
+  String ipText = String(ip[0]) + "." + String(ip[1]) + "." + String(ip[2]) + "." + String(ip[3]);
+  rstpLink = "rtsp://" + ipText + ":554";
     Serial.println(rstpLink);
     return rstpLink;
 }
@@ -407,7 +408,8 @@ void printInfo(void)
     Serial.print(ip);
     Serial.print(":");
     rtsp.printInfo();
-    rstpLink = "rtsp://" + String(ip.get_address()) + ":" +String(rtsp.getPort());
+    String ipText = String(ip[0]) + "." + String(ip[1]) + "." + String(ip[2]) + "." + String(ip[3]);
+    rstpLink = "rtsp://" + ipText + ":554";
     Serial.println("- Audio -");
     audio.printInfo();
 
@@ -490,8 +492,8 @@ void buttonMangerTask(void *param){
    if (buttonManager.isButtonPressed()) {      
       ledManager.setNextPatternMultiple(30000); // for 30 sec
       cameraReStart();     
-      char tmpBuf[64];
-      rstpLink.toCharArray(tmpBuf, (rstpLink.length()+1));
+      char tmpBuf[96] = {0};
+      rstpLink.toCharArray(tmpBuf, sizeof(tmpBuf));
       // Publish MQTT message
       mqttManager.publishMessage( PUB_TOPIC_BELL,tmpBuf,1);
       textToSpeech("doorBell.mp3", " Welcome at 3580, please wait for some time");

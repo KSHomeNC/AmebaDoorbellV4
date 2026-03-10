@@ -1,12 +1,18 @@
 import socket
 import tkinter as tk
+import threading
 import re
 import os
 import tempfile
+import time
+import traceback
 from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog
 from tkinter import messagebox
+from tkinter import ttk
+
+from PIL import Image, ImageTk
 
 
 DEFAULT_PORT = 4505
@@ -18,6 +24,12 @@ STATUS_COLOR_PASS = "#0f7a2a"
 STATUS_COLOR_FAILED = "#b00020"
 STATUS_COLOR_DEFAULT = "#2b2b2b"
 GUI_BG_COLOR = "#66cdaa"
+
+MQTT_BROKER = os.getenv("MQTT_BROKER", "192.168.12.198")
+MQTT_PORT = int(os.getenv("MQTT_PORT", "1883"))
+MQTT_TOPIC = os.getenv("MQTT_TOPIC", "doorbell/live")
+
+os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp"
 
 
 def _normalize_gui_bg_color(color_value: str) -> str:
@@ -50,8 +62,8 @@ CONFIG_GROUPS = {
     ],
     "Pub/Sub Category": [
         ("topic.bell", "Bell"),
-        ("topic.sub_rtsp", "Sub Play RTSP"),
-        ("topic.pub_rtsp_start", "Pub RTSP Start"),
+        ("topic.sub_rtsp", "Sub RTSP Start"),
+        ("topic.pub_rtsp_start", "Pub RTSP Start Ack"),
         ("topic.sub_rtsp_stop", "Sub RTSP Stop"),
         ("topic.pub_rtsp_stop_ack", "Pub RTSP Stop Ack"),
         ("topic.sub_bell_ack", "Sub Doorbell Ack"),
@@ -60,34 +72,34 @@ CONFIG_GROUPS = {
 }
 
 DEFAULT_CONFIG_VALUES = {
-    "wifi.ssid": "",
-    "wifi.pass": "",
-    "wifi.host": "",
-    "mqtt.server": "",
+    "wifi.ssid": "subhSpec",
+    "wifi.pass": "pawan@158",
+    "wifi.host": "Ameba_doorbellTest",
+    "mqtt.server": "192.168.12.198",
     "mqtt.port": "1883",
-    "mqtt.client": "",
+    "mqtt.client": "Advance doorbell_1",
     "mqtt.willmsg": "offline",
-    "mqtt.initmsg": "",
-    "topic.bell": "",
-    "topic.sub_rtsp": "",
-    "topic.pub_rtsp_start": "",
-    "topic.sub_rtsp_stop": "",
-    "topic.pub_rtsp_stop_ack": "",
-    "topic.sub_bell_ack": "",
-    "topic.will": "",
+    "mqtt.initmsg": "online",
+    "topic.bell": "ringbell",
+    "topic.sub_rtsp": "rtsp_start",
+    "topic.pub_rtsp_start": "rtsp_start_Ack",
+    "topic.sub_rtsp_stop": "rtsp_stop",
+    "topic.pub_rtsp_stop_ack": "rtsp_stop_Ack",
+    "topic.sub_bell_ack": "ringbell_Ack",
+    "topic.will": "cnx/status",
 }
 
 CONFIG_KEYS = list(DEFAULT_CONFIG_VALUES.keys())
 
 PUB_TOPIC_OPTIONS = [
     ("topic.bell", "Bell"),
-    ("topic.pub_rtsp_start", "Pub RTSP Start"),
+    ("topic.pub_rtsp_start", "Pub RTSP Start Ack"),
     ("topic.pub_rtsp_stop_ack", "Pub RTSP Stop Ack"),
     ("topic.will", "Will Topic"),
 ]
 
 SUB_TOPIC_OPTIONS = [
-    ("topic.sub_rtsp", "Sub Play RTSP"),
+    ("topic.sub_rtsp", "Sub RTSP Start"),
     ("topic.sub_rtsp_stop", "Sub RTSP Stop"),
     ("topic.sub_bell_ack", "Sub Doorbell Ack"),
 ]
@@ -115,13 +127,102 @@ class Amb82ConfiguratorApp:
             key: tk.BooleanVar(value=True) for key, _ in SUB_TOPIC_OPTIONS
         }
         self.sd_entries: list[tuple[str, bool, int]] = []
+        self.monitor_rtsp_url = tk.StringVar(value="")
+        self.monitor_mqtt_broker = tk.StringVar(value=MQTT_BROKER)
+        self.monitor_mqtt_port = tk.StringVar(value=str(MQTT_PORT))
+        self.monitor_status_text = tk.StringVar(value="Monitoring idle")
+        self.monitor_expected_ack_text = tk.StringVar(value="Expected ack: -")
+        self.monitor_last_rx_text = tk.StringVar(value="Last rx: -")
+
+        self.monitor_video_thread: threading.Thread | None = None
+        self.monitor_video_stop_event = threading.Event()
+        self.monitor_video_lock = threading.RLock()
+        self.monitor_video_running = False
+        self.monitor_video_paused = False
+        self.monitor_video_reopen = False
+        self.monitor_video_capture = None
+        self.monitor_waiting_for_ack = False
+        self.monitor_expected_ack_topic = ""
+        self.monitor_expected_ack_suffix = ""
+        self.monitor_preview_photo: ImageTk.PhotoImage | None = None
+        self.monitor_frame_update_pending = False
+
+        self.mqtt_client = None
+        self.mqtt_connected = False
+        self.mqtt_worker_thread: threading.Thread | None = None
+        self.monitor_subscribed_topics_normalized: set[str] = set()
         self.connected = False
 
         self._build_ui()
 
     def _build_ui(self) -> None:
-        top = tk.LabelFrame(self.root, text="Client to connect", padx=10, pady=10, bg=GUI_BG_COLOR)
-        top.pack(fill=tk.X, padx=10, pady=(10, 0))
+        self._build_shared_client_connect(self.root)
+
+        self._configure_tab_style()
+
+        tab_container = tk.Frame(self.root, padx=10, pady=3, bg=GUI_BG_COLOR)
+        tab_container.pack(fill=tk.BOTH, expand=True)
+
+        self.tabs = ttk.Notebook(tab_container, style="Custom.TNotebook")
+        self.configuration_tab = tk.Frame(self.tabs, bg=GUI_BG_COLOR)
+        self.diagnostic_tab = tk.Frame(self.tabs, bg=GUI_BG_COLOR)
+        self.monitoring_tab = tk.Frame(self.tabs, bg=GUI_BG_COLOR)
+
+        self.tabs.add(self.configuration_tab, text="Configuration")
+        self.tabs.add(self.diagnostic_tab, text="Diagnostic")
+        self.tabs.add(self.monitoring_tab, text="Monitoring")
+        self.tabs.pack(fill=tk.BOTH, expand=True)
+
+        self._build_configuration_tab()
+        self._build_diagnostic_tab()
+        self._build_monitoring_tab()
+
+        common_section = tk.Frame(self.root, padx=10, pady=0, bg=GUI_BG_COLOR)
+        common_section.pack(fill=tk.BOTH, expand=False, pady=(0, 2))
+
+        self._build_status_history(common_section)
+
+        buttons = tk.Frame(self.root, padx=10, pady=2, bg=GUI_BG_COLOR)
+        buttons.pack(fill=tk.X)
+
+        self.export_log_button = tk.Button(buttons, text="Export Log", width=12, command=self.on_export_log)
+        self.export_log_button.pack(side=tk.LEFT, padx=(0, 8))
+        self.close_button = tk.Button(buttons, text="Close", width=12, command=self.on_close)
+        self.close_button.pack(side=tk.RIGHT)
+
+        self.tabs.select(self.monitoring_tab)
+
+        self._set_connected_ui_state(False)
+
+    def _configure_tab_style(self) -> None:
+        style = ttk.Style(self.root)
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
+
+        style.configure(
+            "Custom.TNotebook",
+            background=GUI_BG_COLOR,
+            borderwidth=0,
+            tabmargins=(2, 4, 2, 0),
+        )
+        style.configure(
+            "Custom.TNotebook.Tab",
+            background="#3f7fdb",
+            foreground="white",
+            padding=(16, 8),
+            borderwidth=0,
+        )
+        style.map(
+            "Custom.TNotebook.Tab",
+            background=[("selected", "#1f5fbf"), ("active", "#5f97ea")],
+            foreground=[("selected", "white"), ("active", "white")],
+        )
+
+    def _build_shared_client_connect(self, parent: tk.Widget) -> None:
+        top = tk.LabelFrame(parent, text="Client to connect", padx=10, pady=10, bg=GUI_BG_COLOR)
+        top.pack(fill=tk.X, padx=10, pady=(8, 2))
 
         tk.Label(top, text="Board IP:", bg=GUI_BG_COLOR).grid(row=0, column=0, sticky="w")
         tk.Entry(top, textvariable=self.board_ip, width=22).grid(row=0, column=1, padx=(6, 14), sticky="w")
@@ -142,8 +243,8 @@ class Amb82ConfiguratorApp:
         )
         self.status_label.grid(row=0, column=4, sticky="e", padx=(20, 0))
 
-
-        config_section = tk.Frame(self.root, padx=10, pady=2, bg=GUI_BG_COLOR)
+    def _build_configuration_tab(self) -> None:
+        config_section = tk.Frame(self.configuration_tab, padx=10, pady=8, bg=GUI_BG_COLOR)
         config_section.pack(fill=tk.BOTH, expand=True)
 
         device_config_group = tk.LabelFrame(
@@ -167,28 +268,104 @@ class Amb82ConfiguratorApp:
         self.read_config_button = tk.Button(config_actions, text="Read Config", width=12, command=self.on_read_config)
         self.read_config_button.pack(side=tk.RIGHT)
 
-        lower_content_row = tk.Frame(config_section, bg=GUI_BG_COLOR)
-        lower_content_row.pack(fill=tk.BOTH, expand=True, pady=(8, 0))
-        lower_content_row.grid_columnconfigure(0, weight=1)
-        lower_content_row.grid_columnconfigure(1, weight=1)
+    def _build_diagnostic_tab(self) -> None:
+        container = tk.Frame(self.diagnostic_tab, padx=10, pady=10, bg=GUI_BG_COLOR)
+        container.pack(fill=tk.BOTH, expand=True)
+        self._build_sd_explorer(container)
 
-        sd_container = tk.Frame(lower_content_row, bg=GUI_BG_COLOR)
-        sd_container.grid(row=0, column=0, padx=(0, 6), sticky="nsew")
-        history_container = tk.Frame(lower_content_row, bg=GUI_BG_COLOR)
-        history_container.grid(row=0, column=1, padx=(6, 0), sticky="nsew")
+    def _build_monitoring_tab(self) -> None:
+        container = tk.Frame(self.monitoring_tab, padx=10, pady=10, bg=GUI_BG_COLOR)
+        container.pack(fill=tk.BOTH, expand=True)
 
-        self._build_sd_explorer(sd_container)
-        self._build_status_history(history_container)
+        mqtt_group = tk.LabelFrame(container, text="MQTT Stream Source", padx=8, pady=8, bg=GUI_BG_COLOR)
+        mqtt_group.pack(fill=tk.X, pady=(0, 8))
 
-        buttons = tk.Frame(self.root, padx=10, pady=6, bg=GUI_BG_COLOR)
-        buttons.pack(fill=tk.X)
+        tk.Label(mqtt_group, text="Broker:", bg=GUI_BG_COLOR).grid(row=0, column=0, sticky="w")
+        tk.Entry(mqtt_group, textvariable=self.monitor_mqtt_broker, width=24).grid(row=0, column=1, padx=(6, 10), sticky="w")
+        tk.Label(mqtt_group, text="Port:", bg=GUI_BG_COLOR).grid(row=0, column=2, sticky="w")
+        tk.Entry(mqtt_group, textvariable=self.monitor_mqtt_port, width=8).grid(row=0, column=3, padx=(6, 10), sticky="w")
+        self.monitor_mqtt_connect_button = tk.Button(mqtt_group, text="MQTT Connect", width=12, command=self.on_monitor_mqtt_connect)
+        self.monitor_mqtt_connect_button.grid(row=0, column=4, padx=(6, 6), sticky="e")
+        self.monitor_mqtt_disconnect_button = tk.Button(mqtt_group, text="MQTT Disconnect", width=12, command=self.on_monitor_mqtt_disconnect)
+        self.monitor_mqtt_disconnect_button.grid(row=0, column=5, sticky="e")
 
-        self.export_log_button = tk.Button(buttons, text="Export Log", width=12, command=self.on_export_log)
-        self.export_log_button.pack(side=tk.LEFT, padx=(0, 8))
-        self.close_button = tk.Button(buttons, text="Close", width=12, command=self.on_close)
-        self.close_button.pack(side=tk.RIGHT)
+        pub_topics_row = tk.Frame(mqtt_group, bg=GUI_BG_COLOR)
+        pub_topics_row.grid(row=1, column=0, columnspan=6, sticky="w", pady=(8, 0))
+        tk.Label(pub_topics_row, text="Sub Topics:", bg=GUI_BG_COLOR).pack(side=tk.LEFT)
 
-        self._set_connected_ui_state(False)
+        for key, label in PUB_TOPIC_OPTIONS:
+            self.pub_topic_checks[key].set(True)
+            display_label = label
+            if key == "topic.bell":
+                display_label = "Ringbell"
+            elif display_label.startswith("Pub "):
+                display_label = display_label[4:]
+
+            tk.Checkbutton(
+                pub_topics_row,
+                text=display_label,
+                variable=self.pub_topic_checks[key],
+                anchor="w",
+                bg=GUI_BG_COLOR,
+            ).pack(side=tk.LEFT, padx=(8, 0))
+
+        video_group = tk.LabelFrame(container, text="Video Control (RTSP / H.264)", padx=8, pady=8, bg=GUI_BG_COLOR)
+        video_group.pack(fill=tk.BOTH, expand=True)
+
+        tk.Label(video_group, text="Current RTSP URL:", bg=GUI_BG_COLOR).grid(row=0, column=0, sticky="w")
+        self.rtsp_entry = tk.Entry(video_group, textvariable=self.monitor_rtsp_url, width=78)
+        self.rtsp_entry.grid(row=0, column=1, columnspan=4, padx=(8, 0), sticky="ew")
+
+        self.monitor_play_button = tk.Button(video_group, text="Play", width=10, command=self.on_monitor_play)
+        self.monitor_play_button.grid(row=1, column=1, padx=(8, 6), pady=(8, 0), sticky="w")
+        self.monitor_pause_button = tk.Button(video_group, text="Pause", width=10, command=self.on_monitor_pause)
+        self.monitor_pause_button.grid(row=1, column=2, padx=(0, 6), pady=(8, 0), sticky="w")
+        self.monitor_stop_button = tk.Button(video_group, text="Stop/Close", width=12, command=self.on_monitor_stop)
+        self.monitor_stop_button.grid(row=1, column=3, pady=(8, 0), sticky="w")
+
+        tk.Label(video_group, textvariable=self.monitor_status_text, anchor="w", bg=GUI_BG_COLOR).grid(
+            row=2,
+            column=0,
+            columnspan=5,
+            sticky="ew",
+            pady=(10, 0),
+        )
+
+        tk.Label(video_group, textvariable=self.monitor_expected_ack_text, anchor="w", bg=GUI_BG_COLOR).grid(
+            row=3,
+            column=0,
+            columnspan=5,
+            sticky="ew",
+            pady=(4, 0),
+        )
+
+        tk.Label(video_group, textvariable=self.monitor_last_rx_text, anchor="w", bg=GUI_BG_COLOR).grid(
+            row=4,
+            column=0,
+            columnspan=5,
+            sticky="ew",
+            pady=(2, 0),
+        )
+
+        preview_frame = tk.LabelFrame(video_group, text="Live Preview", padx=6, pady=6, bg=GUI_BG_COLOR)
+        preview_frame.grid(row=5, column=0, columnspan=5, sticky="nsew", pady=(8, 0))
+        self.monitor_preview_label = tk.Label(
+            preview_frame,
+            text="No video",
+            width=88,
+            height=22,
+            anchor="center",
+            bg="#1f1f1f",
+            fg="white",
+        )
+        self.monitor_preview_label.pack(fill=tk.BOTH, expand=True)
+
+        video_group.grid_rowconfigure(5, weight=1)
+        video_group.grid_columnconfigure(4, weight=1)
+
+        self.monitor_pause_button.config(state=tk.DISABLED)
+        self.monitor_stop_button.config(state=tk.DISABLED)
+        self.monitor_mqtt_disconnect_button.config(state=tk.DISABLED)
 
     def _build_config_groups(self, parent: tk.Widget) -> None:
         groups_row = tk.Frame(parent, bg=GUI_BG_COLOR)
@@ -300,6 +477,541 @@ class Amb82ConfiguratorApp:
         history_frame.pack(fill=tk.BOTH, expand=True)
         self.status_history_list = tk.Listbox(history_frame, height=10)
         self.status_history_list.pack(fill=tk.BOTH, expand=True)
+
+    def _set_monitor_status(self, text: str) -> None:
+        self.monitor_status_text.set(text)
+        self._set_status("Monitoring", "IN PROGRESS", text)
+
+    def _set_monitor_expected_ack(self, topic: str) -> None:
+        if topic.strip() == "":
+            self.monitor_expected_ack_text.set("Expected ack: -")
+        else:
+            self.monitor_expected_ack_text.set(f"Expected ack: {topic}")
+
+    def _set_monitor_last_rx(self, topic: str, payload: str) -> None:
+        text_payload = payload.strip().replace("\n", " ").replace("\r", " ")
+        if len(text_payload) > 90:
+            text_payload = text_payload[:90] + "..."
+        self.monitor_last_rx_text.set(f"Last rx: {topic} | {text_payload}")
+
+    def _clear_monitor_preview(self) -> None:
+        self.monitor_preview_photo = None
+        self.monitor_preview_label.configure(image="", text="No video")
+
+    def _render_monitor_frame(self, frame_bgr) -> None:
+        try:
+            import cv2  # type: ignore
+        except ImportError:
+            self.monitor_frame_update_pending = False
+            return
+
+        try:
+            frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+            image = Image.fromarray(frame_rgb)
+
+            preview_width = self.monitor_preview_label.winfo_width()
+            preview_height = self.monitor_preview_label.winfo_height()
+            if preview_width < 2 or preview_height < 2:
+                preview_width, preview_height = 960, 540
+
+            image.thumbnail((preview_width, preview_height), Image.Resampling.LANCZOS)
+            photo = ImageTk.PhotoImage(image=image)
+            self.monitor_preview_photo = photo
+            self.monitor_preview_label.configure(image=photo, text="")
+        finally:
+            self.monitor_frame_update_pending = False
+
+    def _schedule_monitor_frame(self, frame_bgr) -> None:
+        if self.monitor_frame_update_pending:
+            return
+        self.monitor_frame_update_pending = True
+        self.root.after(0, lambda frame=frame_bgr.copy(): self._render_monitor_frame(frame))
+
+    def _release_monitor_capture(self) -> None:
+        capture = None
+        with self.monitor_video_lock:
+            capture = self.monitor_video_capture
+            self.monitor_video_capture = None
+        if capture is not None:
+            try:
+                capture.release()
+            except Exception:
+                pass
+
+    def _open_monitor_capture(self, rtsp_url: str):
+        try:
+            import cv2  # type: ignore
+        except ImportError:
+            self.root.after(0, lambda: messagebox.showerror("RTSP", "OpenCV is not installed. Please install: pip install opencv-python"))
+            return None
+
+        capture = cv2.VideoCapture(rtsp_url, cv2.CAP_FFMPEG)
+        if not capture.isOpened():
+            return None
+        capture.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        return capture
+
+    def _monitor_video_loop(self) -> None:
+        try:
+            import cv2  # type: ignore
+        except ImportError:
+            self.root.after(0, lambda: self._set_monitor_status("OpenCV missing"))
+            self.root.after(0, self.on_monitor_stop)
+            return
+
+        last_error_time = 0.0
+
+        while not self.monitor_video_stop_event.is_set():
+            with self.monitor_video_lock:
+                paused = self.monitor_video_paused
+                should_reopen = self.monitor_video_reopen
+                stream_url = self.monitor_rtsp_url.get().strip()
+                capture = self.monitor_video_capture
+
+            if not stream_url:
+                time.sleep(0.2)
+                continue
+
+            if capture is None or should_reopen:
+                self._release_monitor_capture()
+                self.root.after(0, lambda: self._set_monitor_status(f"Opening stream: {stream_url}"))
+                opened_capture = self._open_monitor_capture(stream_url)
+                if opened_capture is None:
+                    now = time.time()
+                    if now - last_error_time > 1.0:
+                        last_error_time = now
+                        self.root.after(0, lambda: self._set_monitor_status("Failed to open stream; retrying..."))
+                    time.sleep(0.4)
+                    continue
+                with self.monitor_video_lock:
+                    self.monitor_video_capture = opened_capture
+                    self.monitor_video_reopen = False
+                    capture = opened_capture
+
+            if paused:
+                time.sleep(0.05)
+                continue
+
+            ok, frame = capture.read()
+            if not ok or frame is None:
+                now = time.time()
+                if now - last_error_time > 1.0:
+                    last_error_time = now
+                    self.root.after(0, lambda: self._set_monitor_status("Stream read failed; reconnecting..."))
+                self._release_monitor_capture()
+                time.sleep(0.3)
+                continue
+
+            self._schedule_monitor_frame(frame)
+            time.sleep(0.01)
+
+        self._release_monitor_capture()
+        self.root.after(0, self._clear_monitor_preview)
+
+    def _ensure_monitor_video_thread(self) -> None:
+        if self.monitor_video_thread is not None and self.monitor_video_thread.is_alive():
+            return
+        self.monitor_video_stop_event.clear()
+        self.monitor_video_thread = threading.Thread(target=self._monitor_video_loop, daemon=True)
+        self.monitor_video_thread.start()
+
+    def _build_host_topic(self, suffix: str) -> str:
+        topic_suffix = suffix.strip().replace("\\", "/")
+        while topic_suffix.startswith("/"):
+            topic_suffix = topic_suffix[1:]
+
+        host_name = self.config_vars["wifi.host"].get().strip().strip("/")
+
+        if host_name != "":
+            host_prefix = f"{host_name}/"
+            if topic_suffix == host_name:
+                topic_suffix = ""
+            elif topic_suffix.startswith(host_prefix):
+                topic_suffix = topic_suffix[len(host_prefix):]
+
+        if topic_suffix == "":
+            return f"/{host_name}" if host_name else "/"
+        if host_name == "":
+            return f"/{topic_suffix}"
+        return f"/{host_name}/{topic_suffix}"
+
+    def _normalize_topic_for_match(self, topic: str) -> str:
+        normalized = topic.strip().replace("\\", "/")
+        while normalized.startswith("/"):
+            normalized = normalized[1:]
+        while "//" in normalized:
+            normalized = normalized.replace("//", "/")
+        return normalized.lower()
+
+    def _topic_suffix_for_match(self, topic: str) -> str:
+        normalized = self._normalize_topic_for_match(topic)
+        if "/" not in normalized:
+            return normalized
+        return normalized.split("/")[-1]
+
+    def _build_subscribe_variants(self, topic: str) -> list[str]:
+        normalized = topic.strip().replace("\\", "/")
+        while "//" in normalized:
+            normalized = normalized.replace("//", "/")
+        if normalized == "":
+            return []
+        if normalized.startswith("/"):
+            base_variants = [normalized, normalized.lstrip("/")]
+        else:
+            base_variants = [f"/{normalized}", normalized]
+
+        expanded: list[str] = []
+        seen: set[str] = set()
+        for variant in base_variants:
+            lowered = variant.lower()
+            for candidate in (variant, lowered):
+                if candidate and candidate not in seen:
+                    expanded.append(candidate)
+                    seen.add(candidate)
+        return expanded
+
+    def _extract_rtsp_url_from_payload(self, payload: str) -> str:
+        text = payload.strip().strip("\"").strip("'")
+        if text.lower().startswith("rtsp://"):
+            return text
+        match = re.search(r"(rtsp://\S+)", text)
+        if match is None:
+            return ""
+        return match.group(1).strip().strip("\"").strip("'")
+
+    def _start_monitor_playback_from_url(self, rtsp_url: str) -> None:
+        self.monitor_rtsp_url.set(rtsp_url)
+        with self.monitor_video_lock:
+            self.monitor_video_running = True
+            self.monitor_video_paused = False
+            self.monitor_video_reopen = True
+        self._ensure_monitor_video_thread()
+        self.monitor_play_button.config(state=tk.DISABLED)
+        self.monitor_pause_button.config(state=tk.NORMAL)
+        self.monitor_stop_button.config(state=tk.NORMAL)
+        self._set_monitor_status("Playing...")
+
+    def on_monitor_play(self) -> None:
+        if not self.mqtt_connected or self.mqtt_client is None:
+            messagebox.showwarning("Monitoring", "Connect MQTT first.")
+            return
+
+        host_name = self.config_vars["wifi.host"].get().strip()
+        if host_name == "":
+            messagebox.showwarning("Monitoring", "wifi.host is empty. Set host name in Configuration tab.")
+            return
+
+        start_suffix = self.config_vars["topic.sub_rtsp"].get().strip()
+        ack_suffix = self.config_vars["topic.pub_rtsp_start"].get().strip()
+        if start_suffix == "" or ack_suffix == "":
+            messagebox.showwarning("Monitoring", "topic.sub_rtsp and topic.pub_rtsp_start must not be empty.")
+            return
+
+        start_topic = self._build_host_topic(start_suffix)
+        ack_topic = self._build_host_topic(ack_suffix)
+        start_topic_variants = self._build_subscribe_variants(start_topic)
+        if not start_topic_variants:
+            start_topic_variants = [start_topic]
+
+        normalized_expected_ack = self._normalize_topic_for_match(ack_topic)
+        if normalized_expected_ack not in self.monitor_subscribed_topics_normalized:
+            messagebox.showwarning(
+                "Monitoring",
+                (
+                    "Ack topic is not subscribed.\n\n"
+                    f"Expected: {ack_topic}\n"
+                    "Please ensure RTSP Start Ack topic is checked in Sub Topics and reconnect MQTT."
+                ),
+            )
+            self._set_monitor_status(f"Ack topic not subscribed: {ack_topic}")
+            return
+
+        self.monitor_expected_ack_topic = ack_topic
+        self.monitor_expected_ack_suffix = self._topic_suffix_for_match(ack_suffix)
+        self.monitor_waiting_for_ack = True
+        self._set_monitor_expected_ack(ack_topic)
+
+        publish_failed_topics: list[str] = []
+        publish_sent_topics: list[str] = []
+        for topic_name in start_topic_variants:
+            publish_result = self.mqtt_client.publish(topic_name, "play", qos=1)
+            if getattr(publish_result, "rc", 1) == 0:
+                publish_sent_topics.append(topic_name)
+            else:
+                publish_failed_topics.append(topic_name)
+
+        if not publish_sent_topics:
+            self.monitor_waiting_for_ack = False
+            self.monitor_expected_ack_topic = ""
+            self.monitor_expected_ack_suffix = ""
+            self._set_monitor_expected_ack("")
+            messagebox.showerror(
+                "Monitoring MQTT",
+                (
+                    "Failed to publish RTSP start command.\n\n"
+                    f"Tried topics: {', '.join(start_topic_variants)}"
+                ),
+            )
+            return
+
+        if publish_failed_topics:
+            self._set_monitor_status(
+                (
+                    f"Published {', '.join(publish_sent_topics)}; waiting ack on {ack_topic} "
+                    f"(failed: {', '.join(publish_failed_topics)})"
+                )
+            )
+        else:
+            self._set_monitor_status(f"Published {', '.join(publish_sent_topics)}; waiting ack on {ack_topic}")
+
+    def on_monitor_pause(self) -> None:
+        with self.monitor_video_lock:
+            self.monitor_video_paused = True
+        self.monitor_play_button.config(state=tk.NORMAL)
+        self.monitor_pause_button.config(state=tk.DISABLED)
+        self.monitor_stop_button.config(state=tk.NORMAL)
+        self._set_monitor_status("Paused")
+
+    def on_monitor_stop(self) -> None:
+        stop_publish_sent: list[str] = []
+        stop_publish_failed: list[str] = []
+
+        if self.mqtt_connected and self.mqtt_client is not None:
+            stop_suffix = self.config_vars["topic.sub_rtsp_stop"].get().strip()
+            if stop_suffix:
+                stop_topic = self._build_host_topic(stop_suffix)
+                stop_topic_variants = self._build_subscribe_variants(stop_topic)
+                if not stop_topic_variants:
+                    stop_topic_variants = [stop_topic]
+
+                for topic_name in stop_topic_variants:
+                    publish_result = self.mqtt_client.publish(topic_name, "stop", qos=1)
+                    if getattr(publish_result, "rc", 1) == 0:
+                        stop_publish_sent.append(topic_name)
+                    else:
+                        stop_publish_failed.append(topic_name)
+
+        with self.monitor_video_lock:
+            self.monitor_video_running = False
+            self.monitor_video_paused = False
+            self.monitor_video_reopen = False
+        self.monitor_waiting_for_ack = False
+        self.monitor_expected_ack_topic = ""
+        self.monitor_expected_ack_suffix = ""
+        self._set_monitor_expected_ack("")
+        self.monitor_video_stop_event.set()
+        self._release_monitor_capture()
+        self._clear_monitor_preview()
+        self.monitor_play_button.config(state=tk.NORMAL)
+        self.monitor_pause_button.config(state=tk.DISABLED)
+        self.monitor_stop_button.config(state=tk.DISABLED)
+        if stop_publish_sent and stop_publish_failed:
+            self._set_monitor_status(
+                f"Stopped; sent rtsp_stop on {', '.join(stop_publish_sent)} (failed: {', '.join(stop_publish_failed)})"
+            )
+        elif stop_publish_sent:
+            self._set_monitor_status(f"Stopped; sent rtsp_stop on {', '.join(stop_publish_sent)}")
+        elif stop_publish_failed:
+            self._set_monitor_status(f"Stopped; failed to send rtsp_stop on {', '.join(stop_publish_failed)}")
+        else:
+            self._set_monitor_status("Stopped")
+
+    def on_monitor_mqtt_connect(self) -> None:
+        if self.mqtt_connected:
+            self._set_monitor_status("MQTT already connected")
+            return
+
+        broker = self.monitor_mqtt_broker.get().strip()
+        port_text = self.monitor_mqtt_port.get().strip()
+        selected_topics = self._get_selected_monitor_sub_topics()
+
+        if not broker:
+            messagebox.showwarning("Monitoring", "MQTT broker is required.")
+            return
+        if not port_text.isdigit():
+            messagebox.showwarning("Monitoring", "MQTT port must be numeric.")
+            return
+        if not selected_topics:
+            messagebox.showwarning(
+                "Monitoring",
+                "Select at least one Sub Topic and ensure its value is set in Configuration tab.",
+            )
+            return
+
+        self.monitor_subscribed_topics_normalized = set()
+
+        try:
+            import paho.mqtt.client as mqtt  # type: ignore
+        except ImportError:
+            messagebox.showerror("Monitoring", "Missing package: paho-mqtt. Install with: pip install paho-mqtt")
+            return
+
+        def mqtt_worker() -> None:
+            try:
+                client = mqtt.Client(protocol=mqtt.MQTTv311)
+                self.mqtt_client = client
+
+                def on_connect(_client, _userdata, _flags, reason_code, _properties=None):
+                    if reason_code == 0:
+                        self.mqtt_connected = True
+                        self.root.after(0, lambda: self._subscribe_selected_monitor_topics(_client, broker, port_text))
+                        self.root.after(0, lambda: self.monitor_mqtt_connect_button.config(state=tk.DISABLED))
+                        self.root.after(0, lambda: self.monitor_mqtt_disconnect_button.config(state=tk.NORMAL))
+                    else:
+                        self.root.after(0, lambda: self._set_monitor_status(f"MQTT connect failed: rc={reason_code}"))
+                        self.root.after(
+                            0,
+                            lambda: messagebox.showerror(
+                                "Monitoring MQTT",
+                                (
+                                    f"Failed to connect MQTT (rc={reason_code}).\n\n"
+                                    f"Broker: {broker}\nPort: {port_text}\nTopics: {', '.join(selected_topics)}\n\n"
+                                    "Please verify Server IP/Port and try again."
+                                ),
+                            ),
+                        )
+
+                def on_message(_client, _userdata, msg):
+                    payload = msg.payload.decode(errors="replace").strip()
+                    self.root.after(0, lambda: self._set_monitor_last_rx(msg.topic, payload))
+                    self.root.after(0, lambda: self._set_monitor_status(f"MQTT rx: {msg.topic}"))
+                    is_full_topic_match = (
+                        self._normalize_topic_for_match(msg.topic)
+                        == self._normalize_topic_for_match(self.monitor_expected_ack_topic)
+                    )
+                    is_suffix_match = (
+                        self.monitor_expected_ack_suffix != ""
+                        and self._topic_suffix_for_match(msg.topic) == self.monitor_expected_ack_suffix
+                    )
+                    if (
+                        self.monitor_waiting_for_ack
+                        and (is_full_topic_match or is_suffix_match)
+                    ):
+                        rtsp_url = self._extract_rtsp_url_from_payload(payload)
+                        if rtsp_url == "":
+                            self.root.after(0, lambda: self._set_monitor_status("Ack received but payload has no RTSP URL"))
+                            self.root.after(
+                                0,
+                                lambda: messagebox.showwarning(
+                                    "Monitoring",
+                                    f"Ack received on {msg.topic}, but payload has no valid RTSP URL.",
+                                ),
+                            )
+                            return
+                        self.monitor_waiting_for_ack = False
+                        self.root.after(0, lambda: self._set_monitor_status(f"Ack received on {msg.topic}; starting stream"))
+                        self.root.after(0, lambda: self._start_monitor_playback_from_url(rtsp_url))
+                        return
+
+                def on_disconnect(_client, _userdata, reason_code, _properties=None):
+                    self.mqtt_connected = False
+                    self.root.after(0, lambda: self._set_monitor_status(f"MQTT disconnected rc={reason_code}"))
+                    self.root.after(0, lambda: self.monitor_mqtt_connect_button.config(state=tk.NORMAL))
+                    self.root.after(0, lambda: self.monitor_mqtt_disconnect_button.config(state=tk.DISABLED))
+                    if reason_code != 0:
+                        self.root.after(
+                            0,
+                            lambda: messagebox.showwarning(
+                                "Monitoring MQTT",
+                                (
+                                    f"MQTT disconnected unexpectedly (rc={reason_code}).\n\n"
+                                    f"Broker: {broker}\nPort: {port_text}\nTopics: {', '.join(selected_topics)}\n\n"
+                                    "You can enter a different Server IP/Port and reconnect."
+                                ),
+                            ),
+                        )
+
+                client.on_connect = on_connect
+                client.on_message = on_message
+                client.on_disconnect = on_disconnect
+                client.connect(broker, int(port_text), keepalive=60)
+                client.loop_forever()
+            except Exception as exc:
+                self.mqtt_connected = False
+                self.root.after(0, lambda: self._set_monitor_status(f"MQTT error: {exc}"))
+                self.root.after(
+                    0,
+                    lambda: messagebox.showerror(
+                        "Monitoring MQTT",
+                        (
+                            f"Unable to connect to MQTT broker.\n\n"
+                            f"Broker: {broker}\nPort: {port_text}\nTopics: {', '.join(selected_topics)}\n\n"
+                            f"Error: {exc}\n\n"
+                            "Please enter a valid Server IP/Port and retry."
+                        ),
+                    ),
+                )
+                self.root.after(0, lambda: self.monitor_mqtt_connect_button.config(state=tk.NORMAL))
+                self.root.after(0, lambda: self.monitor_mqtt_disconnect_button.config(state=tk.DISABLED))
+                traceback.print_exc()
+
+        self._set_monitor_status("Starting MQTT...")
+        self.mqtt_worker_thread = threading.Thread(target=mqtt_worker, daemon=True)
+        self.mqtt_worker_thread.start()
+
+    def _get_selected_monitor_sub_topics(self) -> list[str]:
+        selected_topics: list[str] = []
+        for key, _ in PUB_TOPIC_OPTIONS:
+            if self.pub_topic_checks[key].get():
+                topic_value = self.config_vars[key].get().strip()
+                if topic_value:
+                    selected_topics.extend(self._build_subscribe_variants(self._build_host_topic(topic_value)))
+        deduplicated_topics: list[str] = []
+        seen_topics: set[str] = set()
+        for topic_name in selected_topics:
+            if topic_name not in seen_topics:
+                deduplicated_topics.append(topic_name)
+                seen_topics.add(topic_name)
+        return deduplicated_topics
+
+    def _subscribe_selected_monitor_topics(self, client, broker: str, port_text: str) -> None:
+        selected_topics = self._get_selected_monitor_sub_topics()
+        if not selected_topics:
+            self._set_monitor_status("No checked Sub Topics to subscribe")
+            messagebox.showwarning(
+                "Monitoring",
+                "MQTT connected, but no checked Sub Topics are configured. Please select topics and reconnect.",
+            )
+            return
+
+        subscribed: list[str] = []
+        subscribed_normalized: set[str] = set()
+        for topic_name in selected_topics:
+            result = client.subscribe(topic_name, qos=1)
+            if isinstance(result, tuple) and len(result) > 0 and result[0] == 0:
+                subscribed.append(topic_name)
+            subscribed_normalized.add(self._normalize_topic_for_match(topic_name))
+
+        if not subscribed:
+            self.monitor_subscribed_topics_normalized = set()
+            self._set_monitor_status("Connected, but topic subscribe failed")
+            messagebox.showerror(
+                "Monitoring MQTT",
+                (
+                    f"Connected to MQTT {broker}:{port_text}, but failed to subscribe selected Sub Topics.\n\n"
+                    f"Selected: {', '.join(selected_topics)}"
+                ),
+            )
+            return
+
+        self.monitor_subscribed_topics_normalized = subscribed_normalized
+
+        topic_list = ", ".join(subscribed)
+        self._set_monitor_status(f"Connected MQTT {broker}:{port_text}, subscribed {topic_list}")
+
+    def on_monitor_mqtt_disconnect(self) -> None:
+        if self.mqtt_client is not None:
+            try:
+                self.mqtt_client.disconnect()
+                self.mqtt_client.loop_stop()
+            except Exception:
+                pass
+        self.mqtt_client = None
+        self.mqtt_connected = False
+        self.monitor_subscribed_topics_normalized = set()
+        self.monitor_mqtt_connect_button.config(state=tk.NORMAL)
+        self.monitor_mqtt_disconnect_button.config(state=tk.DISABLED)
+        self._set_monitor_status("MQTT disconnected")
 
     def _normalize_sd_path(self, path: str) -> str:
         cleaned = path.strip()
@@ -886,6 +1598,8 @@ class Amb82ConfiguratorApp:
         messagebox.showinfo("Export Log", f"Status history saved to:\n{output_path}")
 
     def on_close(self) -> None:
+        self.on_monitor_stop()
+        self.on_monitor_mqtt_disconnect()
         self._set_status("Close", "PASS", "application closing")
         self.root.after(80, self.root.destroy)
 

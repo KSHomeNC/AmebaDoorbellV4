@@ -190,9 +190,9 @@ void UserConfigService::setDefaultUserConfig()
 
   safeCopy(currentConfig.mqtt.topics.pubBell, sizeof(currentConfig.mqtt.topics.pubBell), "ringbell");
   safeCopy(currentConfig.mqtt.topics.subPlayRtsp, sizeof(currentConfig.mqtt.topics.subPlayRtsp), "rtsp_start");
-  safeCopy(currentConfig.mqtt.topics.pubPlayRtspStart, sizeof(currentConfig.mqtt.topics.pubPlayRtspStart), "rtsp_started");
+  safeCopy(currentConfig.mqtt.topics.pubPlayRtspStart, sizeof(currentConfig.mqtt.topics.pubPlayRtspStart), "rtsp_start_Ack");
   safeCopy(currentConfig.mqtt.topics.subPlayRtspStop, sizeof(currentConfig.mqtt.topics.subPlayRtspStop), "rtsp_stop");
-  safeCopy(currentConfig.mqtt.topics.pubPlayRtspStopAck, sizeof(currentConfig.mqtt.topics.pubPlayRtspStopAck), "stop_Ack");
+  safeCopy(currentConfig.mqtt.topics.pubPlayRtspStopAck, sizeof(currentConfig.mqtt.topics.pubPlayRtspStopAck), "rtsp_stop_Ack");
   safeCopy(currentConfig.mqtt.topics.subDoorbellAck, sizeof(currentConfig.mqtt.topics.subDoorbellAck), "ringbell_Ack");
   safeCopy(currentConfig.mqtt.topics.willTopic, sizeof(currentConfig.mqtt.topics.willTopic), "cnx/status");
 }
@@ -286,6 +286,20 @@ void UserConfigService::init()
     Serial.println("CFG: save defaults done");
   } else {
     Serial.println("CFG: loadFromFlash done");
+
+    String startAckTopic = normalizeTopicSuffix(
+      String(currentConfig.mqtt.topics.pubPlayRtspStart),
+      currentConfig.network.hostName
+    );
+    if (startAckTopic.equalsIgnoreCase("rtsp_started")) {
+      Serial.println("CFG: migrating legacy topic.pub_rtsp_start -> rtsp_start_Ack");
+      safeCopy(
+        currentConfig.mqtt.topics.pubPlayRtspStart,
+        sizeof(currentConfig.mqtt.topics.pubPlayRtspStart),
+        "rtsp_start_Ack"
+      );
+      saveToFlash();
+    }
   }
 }
 
