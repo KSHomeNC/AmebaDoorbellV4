@@ -691,6 +691,47 @@ class Amb82ConfiguratorApp:
         self.monitor_stop_button.config(state=tk.NORMAL)
         self._set_monitor_status("Playing...")
 
+    def _is_ringbell_topic(self, topic: str) -> bool:
+        ringbell_suffix = self.config_vars["topic.bell"].get().strip()
+        if ringbell_suffix == "":
+            return False
+
+        expected_ringbell_topic = self._build_host_topic(ringbell_suffix)
+        is_full_topic_match = (
+            self._normalize_topic_for_match(topic)
+            == self._normalize_topic_for_match(expected_ringbell_topic)
+        )
+        is_suffix_match = (
+            self._topic_suffix_for_match(topic)
+            == self._topic_suffix_for_match(ringbell_suffix)
+        )
+        return is_full_topic_match or is_suffix_match
+
+    def _publish_ringbell_ack(self) -> tuple[list[str], list[str]]:
+        publish_sent_topics: list[str] = []
+        publish_failed_topics: list[str] = []
+
+        if not self.mqtt_connected or self.mqtt_client is None:
+            return publish_sent_topics, publish_failed_topics
+
+        ack_suffix = self.config_vars["topic.sub_bell_ack"].get().strip()
+        if ack_suffix == "":
+            return publish_sent_topics, publish_failed_topics
+
+        ack_topic = self._build_host_topic(ack_suffix)
+        ack_topic_variants = self._build_subscribe_variants(ack_topic)
+        if not ack_topic_variants:
+            ack_topic_variants = [ack_topic]
+
+        for topic_name in ack_topic_variants:
+            publish_result = self.mqtt_client.publish(topic_name, "ack", qos=1)
+            if getattr(publish_result, "rc", 1) == 0:
+                publish_sent_topics.append(topic_name)
+            else:
+                publish_failed_topics.append(topic_name)
+
+        return publish_sent_topics, publish_failed_topics
+
     def on_monitor_play(self) -> None:
         if not self.mqtt_connected or self.mqtt_client is None:
             messagebox.showwarning("Monitoring", "Connect MQTT first.")
@@ -875,6 +916,51 @@ class Amb82ConfiguratorApp:
                     payload = msg.payload.decode(errors="replace").strip()
                     self.root.after(0, lambda: self._set_monitor_last_rx(msg.topic, payload))
                     self.root.after(0, lambda: self._set_monitor_status(f"MQTT rx: {msg.topic}"))
+
+                    if self._is_ringbell_topic(msg.topic):
+                        rtsp_url = self._extract_rtsp_url_from_payload(payload)
+                        if rtsp_url == "":
+                            self.root.after(0, lambda: self._set_monitor_status("Ringbell received but payload has no RTSP URL"))
+                            self.root.after(
+                                0,
+                                lambda: messagebox.showwarning(
+                                    "Monitoring",
+                                    f"Ringbell received on {msg.topic}, but payload has no valid RTSP URL.",
+                                ),
+                            )
+                            return
+
+                        ack_sent_topics, ack_failed_topics = self._publish_ringbell_ack()
+                        if ack_sent_topics and ack_failed_topics:
+                            self.root.after(
+                                0,
+                                lambda: self._set_monitor_status(
+                                    (
+                                        f"Ringbell received; sent ack on {', '.join(ack_sent_topics)} "
+                                        f"(failed: {', '.join(ack_failed_topics)}); starting stream"
+                                    )
+                                ),
+                            )
+                        elif ack_sent_topics:
+                            self.root.after(
+                                0,
+                                lambda: self._set_monitor_status(
+                                    f"Ringbell received; sent ack on {', '.join(ack_sent_topics)}; starting stream"
+                                ),
+                            )
+                        elif ack_failed_topics:
+                            self.root.after(
+                                0,
+                                lambda: self._set_monitor_status(
+                                    f"Ringbell received; failed ack on {', '.join(ack_failed_topics)}; starting stream"
+                                ),
+                            )
+                        else:
+                            self.root.after(0, lambda: self._set_monitor_status("Ringbell received; starting stream"))
+
+                        self.root.after(0, lambda: self._start_monitor_playback_from_url(rtsp_url))
+                        return
+
                     is_full_topic_match = (
                         self._normalize_topic_for_match(msg.topic)
                         == self._normalize_topic_for_match(self.monitor_expected_ack_topic)

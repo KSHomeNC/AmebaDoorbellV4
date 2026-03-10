@@ -4,6 +4,7 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <PubSubClient.h>
+#include <semphr.h>
 #include "userConfig.h"
 
 #ifndef MQTT_PUBSUB_LOGS_ENABLE
@@ -22,6 +23,7 @@ class MQTTManager {
     UserConfig runtimeConfig;
     char derivedClientId[20] = {0};
     bool hasDerivedClientId = false;
+    SemaphoreHandle_t clientMutex = nullptr;
 
     unsigned long lastHeartbeatTime = 0;
     const unsigned long heartbeatInterval = 10000; // 10 seconds in milliseconds
@@ -34,6 +36,8 @@ class MQTTManager {
     void updateClientIdFromMac();
     void buildPrefixedTopic(char* destination, size_t destinationSize, const char* hostName, const char* topicName);
     void applyHostPrefixToAllTopics();
+    bool lockClient(uint32_t timeoutMs = 2000);
+    void unlockClient();
   public:
     MQTTManager() : client(espClient) {}
 

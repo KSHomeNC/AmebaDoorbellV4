@@ -1,6 +1,7 @@
 #include "mqttManager.h"
 #include <stdio.h>
 #include <string.h>
+
 extern void cameraReStart();
 extern void triggeredWD( unsigned long time_ms);
 extern String getRstpLink();
@@ -33,6 +34,21 @@ void mqttCallback(char* topic, byte* payload, unsigned int length)
 {
    mqttMgr->mqttCB(topic, payload, length); 
 }
+
+bool MQTTManager::lockClient(uint32_t timeoutMs) {
+  if (clientMutex == nullptr) {
+    return true;
+  }
+  TickType_t ticks = (timeoutMs == 0) ? portMAX_DELAY : pdMS_TO_TICKS(timeoutMs);
+  return xSemaphoreTakeRecursive(clientMutex, ticks) == pdTRUE;
+}
+
+void MQTTManager::unlockClient() {
+  if (clientMutex != nullptr) {
+    xSemaphoreGiveRecursive(clientMutex);
+  }
+}
+
 void MQTTManager :: handleStartMessage(const char* message)
 {
   char buff[96] = {0};
@@ -43,6 +59,10 @@ void MQTTManager :: handleStartMessage(const char* message)
   Serial.print("Publishing RTSP Start Ack on topic: ");
   Serial.println(runtimeConfig.mqtt.topics.pubPlayRtspStart);
 #endif
+    if (!lockClient()) {
+      Serial.println("RTSP Start Ack publish failed: mqtt lock timeout");
+      return;
+    }
     bool published = client.publish(runtimeConfig.mqtt.topics.pubPlayRtspStart, buff, false);
     if (!published) {
       Serial.println("RTSP Start Ack publish failed");
@@ -55,6 +75,7 @@ void MQTTManager :: handleStartMessage(const char* message)
       client.loop();
       delay(10);
     }
+    unlockClient();
 
     cameraReStart();
 
@@ -67,7 +88,12 @@ void MQTTManager :: handleRTSPStop(const char* message)
   Serial.print("Publishing RTSP stop ACK on topic: ");
   Serial.println(runtimeConfig.mqtt.topics.pubPlayRtspStopAck);
 #endif
-  client.publish(runtimeConfig.mqtt.topics.pubPlayRtspStopAck, "Stoped", false);  
+  if (lockClient()) {
+    client.publish(runtimeConfig.mqtt.topics.pubPlayRtspStopAck, "Stoped", false);
+    unlockClient();
+  } else {
+    Serial.println("RTSP stop ACK publish skipped: mqtt lock timeout");
+  }
     triggeredWD(5000); // 1 Sec give sometime to delivered the message before reboot.
    
 }
@@ -212,6 +238,9 @@ void MQTTManager::begin(const UserConfig& config) {
   setConfig(config);
   updateClientIdFromMac();
   mqttMgr = this;
+  if (clientMutex == nullptr) {
+    clientMutex = xSemaphoreCreateRecursiveMutex();
+  }
   espClient.setNonBlockingMode();
   client.setServer(runtimeConfig.mqtt.server, runtimeConfig.mqtt.port);
   client.setSocketTimeout(10); // 10 sec
@@ -225,6 +254,10 @@ void MQTTManager::begin(const UserConfig& config) {
 
 
 bool MQTTManager::reconnect() {
+  if (!lockClient()) {
+    Serial.println("MQTT reconnect skipped: mqtt lock timeout");
+    return false;
+  }
   // Try ONLY ONCE per call to this function
   Serial.print("Attempting MQTT connection...");
 
@@ -243,12 +276,15 @@ bool MQTTManager::reconnect() {
 
     client.subscribe(runtimeConfig.mqtt.topics.subPlayRtsp);
     client.subscribe(runtimeConfig.mqtt.topics.subPlayRtspStop);
+    client.subscribe(runtimeConfig.mqtt.topics.subDoorbellAck);
     client.publish(runtimeConfig.mqtt.topics.willTopic, runtimeConfig.mqtt.initWillMessage, false);
+    unlockClient();
     return true;
   } 
   
   Serial.print("failed, rc=");
   Serial.println(client.state());
+  unlockClient();
   return false;
 }
 
@@ -264,9 +300,18 @@ const char* MQTTManager::getEffectiveClientId() const {
 
 bool MQTTManager::publishMessage(PUB_TOPIC_TYPE topic, const char* message, uint8_t qos) {
   pubMsgStatus = false;
+  if (!lockClient()) {
+    Serial.println("Failed to publish message: mqtt lock timeout");
+    return false;
+  }
   if (!client.connected()) {
+    unlockClient();
     if (!reconnect()) {
       Serial.println("Failed to publish message: MQTT not connected");
+      return false;
+    }
+    if (!lockClient()) {
+      Serial.println("Failed to publish message: mqtt lock timeout");
       return false;
     }
   }
@@ -281,8 +326,16 @@ bool MQTTManager::publishMessage(PUB_TOPIC_TYPE topic, const char* message, uint
 
   if (!client.publish(pubTopic, message,false)) {
     Serial.println("Failed to publish message: Publish error");
+    Serial.print("publish state=");
+    Serial.print(client.state());
+    Serial.print(", connected=");
+    Serial.println(client.connected() ? "true" : "false");
+    unlockClient();
     return false;
   }
+
+  client.loop();
+  unlockClient();
 
   return true;
 }
@@ -300,25 +353,33 @@ void MQTTManager::sendHeartbeat() {
 
 
 void MQTTManager::disconnect(){
-  client.disconnect();
+  if (lockClient()) {
+    client.disconnect();
+    unlockClient();
+  }
 }
 
 void MQTTManager::loop() {
-  if (client.connected()) {
-    client.loop();
-    
-    // Heartbeat logic
-    unsigned long currentTime = millis();
-    if (currentTime - lastHeartbeatTime >= heartbeatInterval) {
-        lastHeartbeatTime = currentTime;
-        sendHeartbeat();
+  if (lockClient()) {
+    if (client.connected()) {
+      client.loop();
+
+      // Heartbeat logic
+      unsigned long currentTime = millis();
+      if (currentTime - lastHeartbeatTime >= heartbeatInterval) {
+          lastHeartbeatTime = currentTime;
+          sendHeartbeat();
+      }
+      unlockClient();
+      return;
     }
-  } else {
-    // Only attempt reconnect every 5 seconds to prevent task starvation
-    static unsigned long lastRetry = 0;
-    if (millis() - lastRetry > 5000) {
-        lastRetry = millis();
-        reconnect();
-    }
+    unlockClient();
+  }
+
+  // Only attempt reconnect every 5 seconds to prevent task starvation
+  static unsigned long lastRetry = 0;
+  if (millis() - lastRetry > 5000) {
+      lastRetry = millis();
+      reconnect();
   }
 }
