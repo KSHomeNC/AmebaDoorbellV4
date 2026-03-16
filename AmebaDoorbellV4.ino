@@ -10,6 +10,10 @@
 #include "AudioEncoder.h"
 #include "RTSP.h"
 #include "WDT.h"
+#include "OTA.h"
+
+extern const char *g_otaState;
+extern const char *OtaState[];
 
 #define AON_WDT_Enable (0)
 #if AON_WDT_Enable == 0
@@ -69,6 +73,7 @@ unsigned long wifiDisconnectTime = 0;
 unsigned long wifiDisconnectTimeOut_ms = 10000;// 10 sec
 #define RINGFAILED "ringFail.txt"
 bool isCameraStarted = false;
+volatile bool isCameraStartInProgress = false;
 
 bool createTasks();
 void ledManagerTask(void *param);
@@ -78,8 +83,40 @@ void fwUpdateTask(void *param);
 void buttonMangerTask(void *param);
 void configManagerTask(void *param);
 void idleTask(void *param);
+void softAPProvisionTask(void *param);
+void monitorProvisionTriggerButton();
+void enterSoftAPProvisionMode();
+void exitSoftAPProvisionMode();
+bool connectWithProvisionedWiFi(unsigned long timeoutMs);
+void cameraReleaseFromCaller();
 
 void consoleCommandHandler(String input);
+bool runFirmwareUpgrade(const String& triggerCommand);
+void setUpgradeLedBlinkingRed();
+void setUpgradeLedSolidRed();
+bool parseOatCommand(const String& triggerCommand, String& serverIp, int& serverPort);
+
+TaskHandle_t ledManagerTaskHandle = NULL;
+TaskHandle_t mqttManagerTaskHandle = NULL;
+TaskHandle_t consoleManagerTaskHandle = NULL;
+TaskHandle_t fwUpdateTaskHandle = NULL;
+TaskHandle_t buttonManagerTaskHandle = NULL;
+TaskHandle_t configManagerTaskHandle = NULL;
+TaskHandle_t idleTaskHandle = NULL;
+TaskHandle_t softAPProvisionTaskHandle = NULL;
+
+volatile bool softApProvisionRequested = false;
+volatile bool softApProvisionActive = false;
+unsigned long provisionButtonHighStartMs = 0;
+const unsigned long provisionButtonHoldMs = 5000;
+
+volatile bool fwUpgradeRequested = false;
+volatile bool fwUpgradeActive = false;
+String fwUpgradeTriggerCommand = "";
+
+OTA ota;
+char oatServerBuffer[64] = "192.168.3.14";
+int oatServerPort = 3000;
 
 #define isTimeOut(st,to)  (((millis()-st)>to)?true:false)
 void triggeredWD( unsigned long time_ms);
@@ -113,55 +150,84 @@ void system_recover(){
 }
 
 void cameraReStart() {
-  if(!isCameraStarted){
-    int cnt = 0;
-    // 1) Configure video, then init video module
-    Camera.configVideoChannel(CHANNEL, configV);
-    Camera.configVideoChannel(CHANNELJPEG, configJPEG);
-    Camera.videoInit();            // or Camera.videoInit(CHANNEL);
+  bool shouldStart = false;
+  taskENTER_CRITICAL();
+  if (!isCameraStarted && !isCameraStartInProgress) {
+    isCameraStartInProgress = true;
+    shouldStart = true;
+  }
+  taskEXIT_CRITICAL();
 
-    // 2) Audio path
-    audio.configAudio(configA);
-    audio.begin();
-    aac.configAudio(configA);
-    aac.begin();
-
-    // 3) RTSP + StreamIO (get consumers ready before frames start)
-    rtsp.configVideo(configV);
-    rtsp.configAudio(configA, CODEC_AAC);
-
-    audioStreamer.registerInput(audio);
-    audioStreamer.registerOutput(aac);
-    
-    do{
-        if(audioStreamer.begin() != 0){
-            delay(100);
-            cnt++;
-            Serial.println("audioStreamer begin failed");
-        }
-        else {
-            break;
-        }
-    }while(  cnt< 5);
-    
-    cnt =0;
-
-    avMixStreamer.registerInput1(Camera.getStream(CHANNEL));
-    avMixStreamer.registerInput2(aac);
-    avMixStreamer.registerOutput(rtsp);
-
-    avMixStreamer.resume();
-
-    // Start sink first, then producer
-    rtsp.begin();
-    Camera.channelBegin(CHANNELJPEG);
-    Camera.channelBegin(CHANNEL);
-
-    delay(300);
-    printInfo();
-    isCameraStarted=true;
+  if (!shouldStart) {
+    Serial.println("cameraReStart ignored: already started or start in progress");
+    return;
   }
 
+  int cnt = 0;
+  bool startedSuccessfully = false;
+
+  // 1) Configure video, then init video module
+  Camera.configVideoChannel(CHANNEL, configV);
+  Camera.configVideoChannel(CHANNELJPEG, configJPEG);
+  Camera.videoInit();            // or Camera.videoInit(CHANNEL);
+
+  // 2) Audio path
+  audio.configAudio(configA);
+  audio.begin();
+  aac.configAudio(configA);
+  aac.begin();
+
+  // 3) RTSP + StreamIO (get consumers ready before frames start)
+  rtsp.configVideo(configV);
+  rtsp.configAudio(configA, CODEC_AAC);
+
+  audioStreamer.registerInput(audio);
+  audioStreamer.registerOutput(aac);
+  
+  do{
+      if(audioStreamer.begin() != 0){
+          delay(100);
+          cnt++;
+          Serial.println("audioStreamer begin failed");
+      }
+      else {
+          break;
+      }
+  }while(  cnt< 5);
+  
+  cnt =0;
+
+  avMixStreamer.registerInput1(Camera.getStream(CHANNEL));
+  avMixStreamer.registerInput2(aac);
+  avMixStreamer.registerOutput(rtsp);
+
+  avMixStreamer.resume();
+
+  // Start sink first, then producer
+  rtsp.begin();
+  Camera.channelBegin(CHANNELJPEG);
+  Camera.channelBegin(CHANNEL);
+
+  delay(300);
+  printInfo();
+  startedSuccessfully = true;
+
+  taskENTER_CRITICAL();
+  isCameraStarted = startedSuccessfully;
+  isCameraStartInProgress = false;
+  taskEXIT_CRITICAL();
+
+  if (!startedSuccessfully) {
+    Serial.println("cameraReStart failed");
+  }
+
+}
+
+void cameraReleaseFromCaller() {
+  taskENTER_CRITICAL();
+  isCameraStarted = false;
+  isCameraStartInProgress = false;
+  taskEXIT_CRITICAL();
 }
 
 void wifiInit()
@@ -235,6 +301,7 @@ void setup()
     ledInfo.offDuration =5000;
     ledManager.setNextPatternSingle(GREEN, &ledInfo); 
     consolenet.setCallback(consoleCommandHandler);
+    pinMode(BTN_CNFG, INPUT);
     createTasks();
     if (isFileAvailable(RINGFAILED)){
       textToSpeech("ringfailed.mp3", "Please ring the bell again");
@@ -242,8 +309,159 @@ void setup()
     }
 }
 
+void monitorProvisionTriggerButton() {
+  if (softApProvisionActive) {
+    return;
+  }
+
+  const int pinState = digitalRead(BTN_CNFG);
+  if (pinState == HIGH) {
+    if (provisionButtonHighStartMs == 0) {
+      provisionButtonHighStartMs = millis();
+    } else if (!softApProvisionRequested && (millis() - provisionButtonHighStartMs >= provisionButtonHoldMs)) {
+      softApProvisionRequested = true;
+      Serial.println("Provision trigger: BTN_CNFG held HIGH for 5 seconds.");
+    }
+  } else {
+    provisionButtonHighStartMs = 0;
+  }
+}
+
+void enterSoftAPProvisionMode() {
+  if (softApProvisionActive) {
+    return;
+  }
+
+  softApProvisionActive = true;
+
+  if (mqttManagerTaskHandle != NULL) {
+    vTaskSuspend(mqttManagerTaskHandle);
+  }
+  if (buttonManagerTaskHandle != NULL) {
+    vTaskSuspend(buttonManagerTaskHandle);
+  }
+  if (configManagerTaskHandle != NULL) {
+    vTaskSuspend(configManagerTaskHandle);
+  }
+  if (fwUpdateTaskHandle != NULL) {
+    vTaskSuspend(fwUpdateTaskHandle);
+  }
+  if (ledManagerTaskHandle != NULL) {
+    vTaskSuspend(ledManagerTaskHandle);
+  }
+
+  const UserConfig& config = UserConfigService::instance().getConfig();
+  uint8_t mac[6] = {0};
+  WiFi.macAddress(mac);
+
+  char apSsid[40] = {0};
+  snprintf(apSsid, sizeof(apSsid), "Ameba-%02X%02X-%.27s", mac[4], mac[5], config.network.hostName);
+
+  char apPassword[32] = {0};
+  snprintf(apPassword, sizeof(apPassword), "doorbell123");
+
+  Serial.println("Entering SoftAP provisioning mode...");
+  WiFi.disconnect();
+  delay(200);
+  
+
+  int apStatus = WiFi.apbegin(apSsid, apPassword, 36);
+  if (apStatus == WL_CONNECTED) {
+    Serial.print("SoftAP started: ");
+    Serial.println(apSsid);
+    Serial.print("SoftAP pass  : ");
+    Serial.println(apPassword);
+    Serial.print("SoftAP IP    : ");
+    Serial.println(WiFi.localIP());
+    Serial.println("Use configurator over this AP to set SSID/password.");
+  } else {
+    Serial.println("SoftAP start failed.");
+  }
+}
+
+void exitSoftAPProvisionMode() {
+  if (!softApProvisionActive) {
+    return;
+  }
+
+  softApProvisionActive = false;
+  provisionButtonHighStartMs = 0;
+
+  if (ledManagerTaskHandle != NULL) {
+    vTaskResume(ledManagerTaskHandle);
+  }
+  if (fwUpdateTaskHandle != NULL) {
+    vTaskResume(fwUpdateTaskHandle);
+  }
+  if (configManagerTaskHandle != NULL) {
+    vTaskResume(configManagerTaskHandle);
+  }
+  if (buttonManagerTaskHandle != NULL) {
+    vTaskResume(buttonManagerTaskHandle);
+  }
+  if (mqttManagerTaskHandle != NULL) {
+    vTaskResume(mqttManagerTaskHandle);
+  }
+}
+
+bool connectWithProvisionedWiFi(unsigned long timeoutMs) {
+  const UserConfig& config = UserConfigService::instance().getConfig();
+
+  if (strlen(config.network.ssid) == 0 || strlen(config.network.password) == 0) {
+    Serial.println("Provision connect skipped: SSID/password is empty.");
+    return false;
+  }
+
+  Serial.print("Provision connect attempt SSID: ");
+  Serial.println(config.network.ssid);
+
+  WiFi.disconnect();
+  delay(200);
+
+  int connectState = WiFi.begin(const_cast<char*>(config.network.ssid), const_cast<char*>(config.network.password));
+  if (connectState != WL_CONNECTED) {
+    unsigned long startAt = millis();
+    while (millis() - startAt < timeoutMs) {
+      if (WiFi.status() == WL_CONNECTED) {
+        break;
+      }
+      delay(250);
+    }
+  }
+
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("Provision connect failed.");
+    return false;
+  }
+
+  Serial.println("Provision connect success.");
+  Serial.print("Assigned IP: ");
+  Serial.println(WiFi.localIP());
+  return true;
+}
+
+void softAPProvisionTask(void *param){
+  (void)param;
+  while(true){
+    if (!softApProvisionRequested || softApProvisionActive) {
+      vTaskDelay(100 / portTICK_PERIOD_MS);
+      continue;
+    }
+
+    softApProvisionRequested = false;
+    enterSoftAPProvisionMode();
+
+    while (softApProvisionActive) {
+      vTaskDelay(1000 / portTICK_PERIOD_MS);
+    }
+  }
+}
+
 void checkWiFiStatus()
 {
+  if (softApProvisionActive) {
+    return;
+  }
   bool wasWiFiAvailable = isWiFiAvailable;
   switch (WiFi.status())
   {
@@ -288,13 +506,27 @@ unsigned char fileReadChunkBuf[FILE_RD_CHUNK_SIZE];
 void consoleCommandHandler(String input){
  
   input.trim();
-  if (input == "CFGREAD" || input == "CFREAD") {
+  String upperInput = input;
+  upperInput.toUpperCase();
+  if (upperInput == "CFGREAD" || upperInput == "CFREAD") {
       String response = UserConfigService::instance().getConfigAsText(mqttManager.getEffectiveClientId());
       consolenet.sendResponse((char*)response.c_str(), response.length());
   }
-  else if (input.startsWith(String("CFGWRITE="))) {
+  else if (upperInput == "CFGWRITE") {
+      if (softApProvisionActive) {
+        if (connectWithProvisionedWiFi(15000)) {
+          exitSoftAPProvisionMode();
+        } else {
+          Serial.println("Provision mode remains active. Update credentials and retry CFGWRITE.");
+        }
+      }
+  }
+  else if (upperInput.startsWith(String("CFGWRITE="))) {
       String response;
       if (UserConfigService::instance().processConsoleCommand(input, response)) {
+        if (response == "CFGWRITE:OK") {
+          response = "CFGWRITE:PERSISTED";
+        }
         consolenet.sendResponse((char*)response.c_str(), response.length());
       } else {
         consolenet.sendResponse("CFGWRITE:NOK", 12);
@@ -311,17 +543,15 @@ void consoleCommandHandler(String input){
       consolenet.sendResponse("OK", 3);
       //facerecog.removeFace(name);
   }
-  else if (input.startsWith(String("OTA"))) {           
-  /*  if(!otaManager.startOTA()){
-      Serial.println("OTA failed retry");
-    }else{
-      LEDPattern pattern = {2, {HIGH, HIGH, HIGH}, {500, 900, 1300}};
-      ledManager.setNextPattern(pattern);
-      while( true){
-        ledManager.loop();
-      }
-    }*/
-  } 
+  else if (input == "OTA" || input == "OAT" || input.startsWith(String("OTA=")) || input.startsWith(String("OAT="))) {
+    if (!fwUpgradeActive) {
+      fwUpgradeTriggerCommand = input;
+      fwUpgradeRequested = true;
+      consolenet.sendResponse("OAT:STARTED", 11);
+    } else {
+      consolenet.sendResponse("OAT:ACTIVE", 10);
+    }
+  }
   else if(input.startsWith(String("DIR"))){
     String path = input.substring(4);    
     int len= getDirList(path, &dirBuff[0], 512);    
@@ -419,37 +649,42 @@ void printInfo(void)
 bool createTasks(){
   bool retVal = true;
 
-  if (xTaskCreate(ledManagerTask, (const char *)"ledManagerTask", 1024, NULL, tskIDLE_PRIORITY + 1, NULL) != pdPASS) {
+    if (xTaskCreate(ledManagerTask, (const char *)"ledManagerTask", 1024, NULL, tskIDLE_PRIORITY + 1, &ledManagerTaskHandle) != pdPASS) {
       printf("\n\r[%s] Create ledManagerTask  failed", __FUNCTION__);
       retVal = false;
   };
 
-  if (xTaskCreate(consoleManagerTask, (const char *)"consoleManagerTask", 2048, NULL, tskIDLE_PRIORITY + 1, NULL) != pdPASS) {
+    if (xTaskCreate(consoleManagerTask, (const char *)"consoleManagerTask", 2048, NULL, tskIDLE_PRIORITY + 1, &consoleManagerTaskHandle) != pdPASS) {
       printf("\n\r[%s] Create consoleManagerTask failed", __FUNCTION__);
       retVal = false;
   };
 
-  if (xTaskCreate(mqttManagerTask, (const char *)"mqttManagerTask", 2048, NULL, tskIDLE_PRIORITY + 5, NULL) != pdPASS) { // highest priority
+    if (xTaskCreate(mqttManagerTask, (const char *)"mqttManagerTask", 2048, NULL, tskIDLE_PRIORITY + 5, &mqttManagerTaskHandle) != pdPASS) { // highest priority
       printf("\n\r[%s] Create mqttManagerTask failed", __FUNCTION__);
       retVal = false;
   };
 
-  if (xTaskCreate(fwUpdateTask, (const char *)"fwUpdateTask", 1024, NULL, tskIDLE_PRIORITY + 1, NULL) != pdPASS) {
+    if (xTaskCreate(fwUpdateTask, (const char *)"fwUpdateTask", 1024, NULL, tskIDLE_PRIORITY + 1, &fwUpdateTaskHandle) != pdPASS) {
       printf("\n\r[%s] Create fwUpdateTask failed", __FUNCTION__);
       retVal = false;
   };
 
-  if (xTaskCreate(configManagerTask, (const char *)"configManagerTask", 2048, NULL, tskIDLE_PRIORITY + 1, NULL) != pdPASS) {
+    if (xTaskCreate(configManagerTask, (const char *)"configManagerTask", 2048, NULL, tskIDLE_PRIORITY + 1, &configManagerTaskHandle) != pdPASS) {
       printf("\n\r[%s] Create configManagerTask failed", __FUNCTION__);
       retVal = false;
   };
 
-  if (xTaskCreate(buttonMangerTask, (const char *)"buttonManger", 2048, NULL, tskIDLE_PRIORITY + 1, NULL) != pdPASS) {
+    if (xTaskCreate(buttonMangerTask, (const char *)"buttonManger", 2048, NULL, tskIDLE_PRIORITY + 1, &buttonManagerTaskHandle) != pdPASS) {
       printf("\n\r[%s] Create buttonMangerTask failed", __FUNCTION__);
       retVal = false;
   };
-  if (xTaskCreate(idleTask, (const char *)"idleTask", 2048, NULL, tskIDLE_PRIORITY + 1, NULL) != pdPASS) {
+    if (xTaskCreate(idleTask, (const char *)"idleTask", 2048, NULL, tskIDLE_PRIORITY + 1, &idleTaskHandle) != pdPASS) {
     printf("\n\r[%s] Create idleTask failed", __FUNCTION__);
+    retVal = false;
+  };
+
+    if (xTaskCreate(softAPProvisionTask, (const char *)"softAPProvisionTask", 2048, NULL, tskIDLE_PRIORITY + 2, &softAPProvisionTaskHandle) != pdPASS) {
+    printf("\n\r[%s] Create softAPProvisionTask failed", __FUNCTION__);
     retVal = false;
   };
 
@@ -483,8 +718,174 @@ void consoleManagerTask(void *param){
 void fwUpdateTask(void *param){
   (void)param;
   while(true){
-    vTaskDelay(1000/portTICK_PERIOD_MS);
+    if (!fwUpgradeRequested) {
+      vTaskDelay(100/portTICK_PERIOD_MS);
+      continue;
+    }
+
+    fwUpgradeRequested = false;
+    fwUpgradeActive = true;
+
+    Serial.println("FW update requested from console. Entering OAT mode.");
+    setUpgradeLedBlinkingRed();
+
+    if (mqttManagerTaskHandle != NULL) {
+      vTaskSuspend(mqttManagerTaskHandle);
+    }
+    if (consoleManagerTaskHandle != NULL) {
+      vTaskSuspend(consoleManagerTaskHandle);
+    }
+    if (buttonManagerTaskHandle != NULL) {
+      vTaskSuspend(buttonManagerTaskHandle);
+    }
+    if (configManagerTaskHandle != NULL) {
+      vTaskSuspend(configManagerTaskHandle);
+    }
+    if (idleTaskHandle != NULL) {
+      vTaskSuspend(idleTaskHandle);
+    }
+
+    Serial.println("OAT mode active. LED blinks red during upgrade.");
+
+    const String triggerCommand = fwUpgradeTriggerCommand;
+    bool upgradeCompleted = runFirmwareUpgrade(triggerCommand);
+
+    if (upgradeCompleted) {
+      setUpgradeLedSolidRed();
+      Serial.println("OAT completed. LED is solid red. Waiting for power cycle.");
+    } else {
+      Serial.println("OAT failed. Device remains in OAT mode until power cycle.");
+    }
+
+    while (true) {
+      vTaskDelay(1000/portTICK_PERIOD_MS);
+    }
   }
+}
+
+void setUpgradeLedBlinkingRed(){
+  LEDinfo ledOff;
+  ledOff.defaultState = false;
+  ledOff.onDuration = 0;
+  ledOff.offDuration = 1;
+
+  LEDinfo redBlink;
+  redBlink.defaultState = true;
+  redBlink.onDuration = 300;
+  redBlink.offDuration = 300;
+
+  ledManager.setNextPatternSingle(BLUE, &ledOff);
+  ledManager.setNextPatternSingle(GREEN, &ledOff);
+  ledManager.setNextPatternSingle(RED, &redBlink);
+}
+
+void setUpgradeLedSolidRed(){
+  LEDinfo ledOff;
+  ledOff.defaultState = false;
+  ledOff.onDuration = 0;
+  ledOff.offDuration = 1;
+
+  LEDinfo redOn;
+  redOn.defaultState = true;
+  redOn.onDuration = 1;
+  redOn.offDuration = 0;
+
+  ledManager.setNextPatternSingle(BLUE, &ledOff);
+  ledManager.setNextPatternSingle(GREEN, &ledOff);
+  ledManager.setNextPatternSingle(RED, &redOn);
+}
+
+bool __attribute__((weak)) runFirmwareUpgrade(const String& triggerCommand){
+  String serverIp;
+  int serverPort = 0;
+
+  if (!parseOatCommand(triggerCommand, serverIp, serverPort)) {
+    Serial.println("OAT command parse failed. Use: OAT=<server_ip>:<port> or OAT=<server_ip>");
+    return false;
+  }
+
+  if (serverIp.length() >= (sizeof(oatServerBuffer) - 1)) {
+    Serial.println("OAT server IP/host is too long.");
+    return false;
+  }
+
+  serverIp.toCharArray(oatServerBuffer, sizeof(oatServerBuffer));
+  oatServerPort = serverPort;
+
+  Serial.print("Starting OAT threads -> server: ");
+  Serial.print(oatServerBuffer);
+  Serial.print(", port: ");
+  Serial.println(oatServerPort);
+
+  ota.start_OTA_threads(oatServerPort, oatServerBuffer);
+
+  unsigned long statusLogAt = 0;
+  bool completed = false;
+
+  while (true) {
+    const char *currentState = g_otaState;
+
+    if (currentState == OtaState[3] || currentState == OtaState[4]) {
+      completed = true;
+      break;
+    }
+
+    if ((millis() - statusLogAt) > 3000) {
+      statusLogAt = millis();
+      Serial.print("[OAT] state: ");
+      Serial.println(currentState);
+    }
+
+    vTaskDelay(100 / portTICK_PERIOD_MS);
+  }
+
+  return completed;
+}
+
+bool parseOatCommand(const String& triggerCommand, String& serverIp, int& serverPort){
+  serverIp = "192.168.3.14";
+  serverPort = 3000;
+
+  String commandText = triggerCommand;
+  commandText.trim();
+
+  int sep = commandText.indexOf('=');
+  if (sep < 0) {
+    return true;
+  }
+
+  String payload = commandText.substring(sep + 1);
+  payload.trim();
+  if (payload.length() == 0) {
+    return true;
+  }
+
+  int colon = payload.lastIndexOf(':');
+  int comma = payload.lastIndexOf(',');
+  int splitPos = (colon > comma) ? colon : comma;
+
+  if (splitPos < 0) {
+    serverIp = payload;
+    return serverIp.length() > 0;
+  }
+
+  String hostPart = payload.substring(0, splitPos);
+  String portPart = payload.substring(splitPos + 1);
+  hostPart.trim();
+  portPart.trim();
+
+  if (hostPart.length() == 0 || portPart.length() == 0) {
+    return false;
+  }
+
+  int parsedPort = portPart.toInt();
+  if (parsedPort <= 0 || parsedPort > 65535) {
+    return false;
+  }
+
+  serverIp = hostPart;
+  serverPort = parsedPort;
+  return true;
 }
 void buttonMangerTask(void *param){
   (void)param;  
@@ -537,11 +938,12 @@ void idleTask(void *param)
 {
     (void)param;
     while(true){
+    monitorProvisionTriggerButton();
         checkWiFiStatus();
         textToSpeechLoop();
         if(!skipWdtRefresh){ // skip if set by botton pressed handler
             wdt.refresh(); // refresh the watchdog
         }
-        vTaskDelay(1000/portTICK_PERIOD_MS);
+    vTaskDelay(100/portTICK_PERIOD_MS);
     }
 }

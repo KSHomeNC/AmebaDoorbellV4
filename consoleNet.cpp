@@ -124,7 +124,13 @@ void consoleNet::processConsoleInput(const String& rawInputInput)
     String cfgInput = "CFGWRITE=" + inputParam;
     String configResponse;
     if (UserConfigService::instance().processConsoleCommand(cfgInput, configResponse)) {
+      if (configResponse == "CFGWRITE:OK") {
+        configResponse = "CFGWRITE:PERSISTED";
+      }
       sendResponse((char*)configResponse.c_str(), configResponse.length());
+      if (callBack) {
+        callBack("CFGWRITE");
+      }
     } else {
       sendResponse((char*)"CFGWRITE:NOK", 12);
     }

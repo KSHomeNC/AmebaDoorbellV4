@@ -23,6 +23,7 @@ class MQTTManager {
     UserConfig runtimeConfig;
     char derivedClientId[20] = {0};
     bool hasDerivedClientId = false;
+    bool rtspSessionActive = false;
     SemaphoreHandle_t clientMutex = nullptr;
 
     unsigned long lastHeartbeatTime = 0;

@@ -28,8 +28,14 @@ GUI_BG_COLOR = "#66cdaa"
 MQTT_BROKER = os.getenv("MQTT_BROKER", "192.168.12.198")
 MQTT_PORT = int(os.getenv("MQTT_PORT", "1883"))
 MQTT_TOPIC = os.getenv("MQTT_TOPIC", "doorbell/live")
+MONITOR_RINGBELL_DEDUP_SECONDS = 3.0
+MONITOR_NO_FRAME_TIMEOUT_SECONDS = 10.0
+MONITOR_CAPTURE_OPEN_TIMEOUT_MS = 1200
+MONITOR_CAPTURE_READ_TIMEOUT_MS = 700
 
-os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp"
+os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = (
+    "rtsp_transport;tcp|timeout;1000000|stimeout;1000000|rw_timeout;1000000|max_delay;500000|fflags;nobuffer|flags;low_delay"
+)
 
 
 def _normalize_gui_bg_color(color_value: str) -> str:
@@ -104,6 +110,17 @@ SUB_TOPIC_OPTIONS = [
     ("topic.sub_bell_ack", "Sub Doorbell Ack"),
 ]
 
+CONTROL_COMMAND_OPTIONS = [
+    "CFGREAD",
+    "CFREAD",
+    "CFGWRITE=",
+    "REG=",
+    "DEL=",
+    "PLAY",
+]
+
+CONTROL_COMMANDS_WITH_PAYLOAD = {"CFGWRITE=", "REG=", "DEL=", "PLAY"}
+
 
 class Amb82ConfiguratorApp:
     def __init__(self, root: tk.Tk) -> None:
@@ -127,12 +144,17 @@ class Amb82ConfiguratorApp:
             key: tk.BooleanVar(value=True) for key, _ in SUB_TOPIC_OPTIONS
         }
         self.sd_entries: list[tuple[str, bool, int]] = []
-        self.monitor_rtsp_url = tk.StringVar(value="")
+        self.monitor_stream_url = ""
         self.monitor_mqtt_broker = tk.StringVar(value=MQTT_BROKER)
         self.monitor_mqtt_port = tk.StringVar(value=str(MQTT_PORT))
-        self.monitor_status_text = tk.StringVar(value="Monitoring idle")
-        self.monitor_expected_ack_text = tk.StringVar(value="Expected ack: -")
-        self.monitor_last_rx_text = tk.StringVar(value="Last rx: -")
+        self.monitor_expected_ack_text = tk.StringVar(value="-")
+        self.monitor_last_rx_text = tk.StringVar(value="-")
+        self.oat_server_ip = tk.StringVar(value="192.168.3.14")
+        self.oat_server_port = tk.StringVar(value="3000")
+        self.control_command = tk.StringVar(value=CONTROL_COMMAND_OPTIONS[0])
+        self.control_payload = tk.StringVar(value="")
+        self.control_hint_text = tk.StringVar(value="No payload needed")
+        self.control_last_response_text = tk.StringVar(value="Last response: -")
 
         self.monitor_video_thread: threading.Thread | None = None
         self.monitor_video_stop_event = threading.Event()
@@ -141,6 +163,8 @@ class Amb82ConfiguratorApp:
         self.monitor_video_paused = False
         self.monitor_video_reopen = False
         self.monitor_video_capture = None
+        self.monitor_last_autostart_url = ""
+        self.monitor_last_autostart_ts = 0.0
         self.monitor_waiting_for_ack = False
         self.monitor_expected_ack_topic = ""
         self.monitor_expected_ack_suffix = ""
@@ -156,26 +180,41 @@ class Amb82ConfiguratorApp:
         self._build_ui()
 
     def _build_ui(self) -> None:
-        self._build_shared_client_connect(self.root)
-
         self._configure_tab_style()
 
         tab_container = tk.Frame(self.root, padx=10, pady=3, bg=GUI_BG_COLOR)
         tab_container.pack(fill=tk.BOTH, expand=True)
 
         self.tabs = ttk.Notebook(tab_container, style="Custom.TNotebook")
-        self.configuration_tab = tk.Frame(self.tabs, bg=GUI_BG_COLOR)
-        self.diagnostic_tab = tk.Frame(self.tabs, bg=GUI_BG_COLOR)
+        self.configuration_root_tab = tk.Frame(self.tabs, bg=GUI_BG_COLOR)
         self.monitoring_tab = tk.Frame(self.tabs, bg=GUI_BG_COLOR)
 
-        self.tabs.add(self.configuration_tab, text="Configuration")
-        self.tabs.add(self.diagnostic_tab, text="Diagnostic")
         self.tabs.add(self.monitoring_tab, text="Monitoring")
+        self.tabs.add(self.configuration_root_tab, text="Configuration")
         self.tabs.pack(fill=tk.BOTH, expand=True)
+
+        self._build_shared_client_connect(self.configuration_root_tab)
+
+        config_tabs_container = tk.Frame(self.configuration_root_tab, padx=10, pady=3, bg=GUI_BG_COLOR)
+        config_tabs_container.pack(fill=tk.BOTH, expand=True)
+
+        self.configuration_tabs = ttk.Notebook(config_tabs_container, style="Custom.TNotebook")
+        self.configuration_tab = tk.Frame(self.configuration_tabs, bg=GUI_BG_COLOR)
+        self.control_tab = tk.Frame(self.configuration_tabs, bg=GUI_BG_COLOR)
+        self.maintanance_tab = tk.Frame(self.configuration_tabs, bg=GUI_BG_COLOR)
+        self.diagnostic_tab = tk.Frame(self.configuration_tabs, bg=GUI_BG_COLOR)
+
+        self.configuration_tabs.add(self.configuration_tab, text="Device Config")
+        self.configuration_tabs.add(self.control_tab, text="Control")
+        self.configuration_tabs.add(self.maintanance_tab, text="Maintanance")
+        self.configuration_tabs.add(self.diagnostic_tab, text="Diagnostic")
+        self.configuration_tabs.pack(fill=tk.BOTH, expand=True)
 
         self._build_configuration_tab()
         self._build_diagnostic_tab()
         self._build_monitoring_tab()
+        self._build_control_tab()
+        self._build_maintanance_tab()
 
         common_section = tk.Frame(self.root, padx=10, pady=0, bg=GUI_BG_COLOR)
         common_section.pack(fill=tk.BOTH, expand=False, pady=(0, 2))
@@ -277,23 +316,39 @@ class Amb82ConfiguratorApp:
         container = tk.Frame(self.monitoring_tab, padx=10, pady=10, bg=GUI_BG_COLOR)
         container.pack(fill=tk.BOTH, expand=True)
 
-        mqtt_group = tk.LabelFrame(container, text="MQTT Stream Source", padx=8, pady=8, bg=GUI_BG_COLOR)
-        mqtt_group.pack(fill=tk.X, pady=(0, 8))
+        monitor_row = tk.Frame(container, bg=GUI_BG_COLOR)
+        monitor_row.pack(fill=tk.BOTH, expand=True)
+        monitor_row.grid_rowconfigure(0, weight=1)
+        monitor_row.grid_columnconfigure(0, weight=0)
+        monitor_row.grid_columnconfigure(1, weight=1)
 
-        tk.Label(mqtt_group, text="Broker:", bg=GUI_BG_COLOR).grid(row=0, column=0, sticky="w")
-        tk.Entry(mqtt_group, textvariable=self.monitor_mqtt_broker, width=24).grid(row=0, column=1, padx=(6, 10), sticky="w")
-        tk.Label(mqtt_group, text="Port:", bg=GUI_BG_COLOR).grid(row=0, column=2, sticky="w")
-        tk.Entry(mqtt_group, textvariable=self.monitor_mqtt_port, width=8).grid(row=0, column=3, padx=(6, 10), sticky="w")
-        self.monitor_mqtt_connect_button = tk.Button(mqtt_group, text="MQTT Connect", width=12, command=self.on_monitor_mqtt_connect)
-        self.monitor_mqtt_connect_button.grid(row=0, column=4, padx=(6, 6), sticky="e")
-        self.monitor_mqtt_disconnect_button = tk.Button(mqtt_group, text="MQTT Disconnect", width=12, command=self.on_monitor_mqtt_disconnect)
-        self.monitor_mqtt_disconnect_button.grid(row=0, column=5, sticky="e")
+        mqtt_group = tk.LabelFrame(monitor_row, text="MQTT Stream Source", padx=8, pady=8, bg=GUI_BG_COLOR)
+        mqtt_group.grid(row=0, column=0, sticky="nsw", padx=(0, 4))
 
-        pub_topics_row = tk.Frame(mqtt_group, bg=GUI_BG_COLOR)
-        pub_topics_row.grid(row=1, column=0, columnspan=6, sticky="w", pady=(8, 0))
-        tk.Label(pub_topics_row, text="Sub Topics:", bg=GUI_BG_COLOR).pack(side=tk.LEFT)
+        broker_group = tk.LabelFrame(mqtt_group, text="Address", padx=8, pady=8, bg=GUI_BG_COLOR)
+        broker_group.grid(row=0, column=0, sticky="ew")
 
-        for key, label in PUB_TOPIC_OPTIONS:
+        topics_group = tk.LabelFrame(mqtt_group, text="Sub Topics", padx=8, pady=8, bg=GUI_BG_COLOR)
+        topics_group.grid(row=1, column=0, sticky="ew", pady=(8, 0))
+
+        log_group = tk.LabelFrame(mqtt_group, text="MQTT Log", padx=8, pady=8, bg=GUI_BG_COLOR)
+        log_group.grid(row=3, column=0, sticky="sew", pady=(8, 0))
+
+        tk.Label(broker_group, text="IP Address:", bg=GUI_BG_COLOR).grid(row=0, column=0, sticky="w")
+        tk.Entry(broker_group, textvariable=self.monitor_mqtt_broker, width=28).grid(row=0, column=1, padx=(8, 0), sticky="w")
+
+        tk.Label(broker_group, text="Port:", bg=GUI_BG_COLOR).grid(row=1, column=0, sticky="w", pady=(6, 0))
+        tk.Entry(broker_group, textvariable=self.monitor_mqtt_port, width=10).grid(row=1, column=1, padx=(8, 0), pady=(6, 0), sticky="w")
+
+        self.monitor_mqtt_connect_button = tk.Button(broker_group, text="MQTT Connect", width=16, command=self.on_monitor_mqtt_connect)
+        self.monitor_mqtt_connect_button.grid(row=2, column=0, columnspan=2, pady=(10, 0), sticky="e")
+
+        self.monitor_mqtt_disconnect_button = tk.Button(broker_group, text="MQTT Disconnect", width=16, command=self.on_monitor_mqtt_disconnect)
+        self.monitor_mqtt_disconnect_button.grid(row=3, column=0, columnspan=2, pady=(6, 0), sticky="e")
+
+        tk.Label(topics_group, text="Sub Topics:", bg=GUI_BG_COLOR).grid(row=0, column=0, sticky="w")
+
+        for index, (key, label) in enumerate(PUB_TOPIC_OPTIONS):
             self.pub_topic_checks[key].set(True)
             display_label = label
             if key == "topic.bell":
@@ -302,53 +357,65 @@ class Amb82ConfiguratorApp:
                 display_label = display_label[4:]
 
             tk.Checkbutton(
-                pub_topics_row,
+                topics_group,
                 text=display_label,
                 variable=self.pub_topic_checks[key],
                 anchor="w",
                 bg=GUI_BG_COLOR,
-            ).pack(side=tk.LEFT, padx=(8, 0))
+            ).grid(row=1 + index, column=0, sticky="w", padx=(16, 0), pady=(3 if index == 0 else 2, 0))
 
-        video_group = tk.LabelFrame(container, text="Video Control (RTSP / H.264)", padx=8, pady=8, bg=GUI_BG_COLOR)
-        video_group.pack(fill=tk.BOTH, expand=True)
-
-        tk.Label(video_group, text="Current RTSP URL:", bg=GUI_BG_COLOR).grid(row=0, column=0, sticky="w")
-        self.rtsp_entry = tk.Entry(video_group, textvariable=self.monitor_rtsp_url, width=78)
-        self.rtsp_entry.grid(row=0, column=1, columnspan=4, padx=(8, 0), sticky="ew")
-
-        self.monitor_play_button = tk.Button(video_group, text="Play", width=10, command=self.on_monitor_play)
-        self.monitor_play_button.grid(row=1, column=1, padx=(8, 6), pady=(8, 0), sticky="w")
-        self.monitor_pause_button = tk.Button(video_group, text="Pause", width=10, command=self.on_monitor_pause)
-        self.monitor_pause_button.grid(row=1, column=2, padx=(0, 6), pady=(8, 0), sticky="w")
-        self.monitor_stop_button = tk.Button(video_group, text="Stop/Close", width=12, command=self.on_monitor_stop)
-        self.monitor_stop_button.grid(row=1, column=3, pady=(8, 0), sticky="w")
-
-        tk.Label(video_group, textvariable=self.monitor_status_text, anchor="w", bg=GUI_BG_COLOR).grid(
-            row=2,
+        tk.Label(log_group, text="Expected ack:", anchor="w", bg=GUI_BG_COLOR).grid(
+            row=0,
             column=0,
-            columnspan=5,
-            sticky="ew",
-            pady=(10, 0),
+            sticky="w",
         )
 
-        tk.Label(video_group, textvariable=self.monitor_expected_ack_text, anchor="w", bg=GUI_BG_COLOR).grid(
-            row=3,
+        tk.Label(
+            log_group,
+            textvariable=self.monitor_expected_ack_text,
+            anchor="w",
+            bg=GUI_BG_COLOR,
+            justify=tk.LEFT,
+            wraplength=360,
+        ).grid(
+            row=1,
             column=0,
-            columnspan=5,
             sticky="ew",
             pady=(4, 0),
         )
 
-        tk.Label(video_group, textvariable=self.monitor_last_rx_text, anchor="w", bg=GUI_BG_COLOR).grid(
-            row=4,
+        tk.Label(log_group, text="Last rx:", anchor="w", bg=GUI_BG_COLOR).grid(
+            row=2,
             column=0,
-            columnspan=5,
-            sticky="ew",
-            pady=(2, 0),
+            sticky="w",
+            pady=(8, 0),
         )
 
+        tk.Label(
+            log_group,
+            textvariable=self.monitor_last_rx_text,
+            anchor="w",
+            bg=GUI_BG_COLOR,
+            justify=tk.LEFT,
+            wraplength=360,
+        ).grid(
+            row=3,
+            column=0,
+            sticky="ew",
+            pady=(4, 0),
+        )
+
+        mqtt_group.grid_columnconfigure(0, weight=1)
+        mqtt_group.grid_rowconfigure(2, weight=1)
+        broker_group.grid_columnconfigure(1, weight=1)
+        topics_group.grid_columnconfigure(0, weight=1)
+        log_group.grid_columnconfigure(0, weight=1)
+
+        video_group = tk.LabelFrame(monitor_row, text="Video Control (RTSP / H.264)", padx=8, pady=8, bg=GUI_BG_COLOR)
+        video_group.grid(row=0, column=1, sticky="nsew")
+
         preview_frame = tk.LabelFrame(video_group, text="Live Preview", padx=6, pady=6, bg=GUI_BG_COLOR)
-        preview_frame.grid(row=5, column=0, columnspan=5, sticky="nsew", pady=(8, 0))
+        preview_frame.grid(row=0, column=0, sticky="nsew")
         self.monitor_preview_label = tk.Label(
             preview_frame,
             text="No video",
@@ -360,12 +427,97 @@ class Amb82ConfiguratorApp:
         )
         self.monitor_preview_label.pack(fill=tk.BOTH, expand=True)
 
-        video_group.grid_rowconfigure(5, weight=1)
-        video_group.grid_columnconfigure(4, weight=1)
+        controls_row = tk.Frame(video_group, bg=GUI_BG_COLOR)
+        controls_row.grid(row=1, column=0, sticky="e", pady=(8, 0))
+        self.monitor_play_button = tk.Button(controls_row, text="Play", width=10, command=self.on_monitor_play)
+        self.monitor_play_button.pack(side=tk.LEFT, padx=(0, 6))
+        self.monitor_pause_button = tk.Button(controls_row, text="Pause", width=10, command=self.on_monitor_pause)
+        self.monitor_pause_button.pack(side=tk.LEFT, padx=(0, 6))
+        self.monitor_stop_button = tk.Button(controls_row, text="Stop/Close", width=12, command=self.on_monitor_stop)
+        self.monitor_stop_button.pack(side=tk.LEFT)
+
+        video_group.grid_rowconfigure(0, weight=1)
+        video_group.grid_columnconfigure(0, weight=1)
 
         self.monitor_pause_button.config(state=tk.DISABLED)
         self.monitor_stop_button.config(state=tk.DISABLED)
         self.monitor_mqtt_disconnect_button.config(state=tk.DISABLED)
+
+    def _build_control_tab(self) -> None:
+        container = tk.Frame(self.control_tab, padx=10, pady=10, bg=GUI_BG_COLOR)
+        container.pack(fill=tk.BOTH, expand=True)
+
+        control_group = tk.LabelFrame(container, text="Console Command Control", padx=8, pady=8, bg=GUI_BG_COLOR)
+        control_group.pack(fill=tk.X, pady=(0, 8))
+
+        tk.Label(control_group, text="Command:", bg=GUI_BG_COLOR).grid(row=0, column=0, sticky="w")
+        self.control_command_combo = ttk.Combobox(
+            control_group,
+            textvariable=self.control_command,
+            values=CONTROL_COMMAND_OPTIONS,
+            state="readonly",
+            width=18,
+        )
+        self.control_command_combo.grid(row=0, column=1, padx=(8, 14), sticky="w")
+        self.control_command_combo.bind("<<ComboboxSelected>>", self.on_control_command_changed)
+
+        tk.Label(control_group, text="Payload:", bg=GUI_BG_COLOR).grid(row=0, column=2, sticky="w")
+        self.control_payload_entry = tk.Entry(control_group, textvariable=self.control_payload, width=52)
+        self.control_payload_entry.grid(row=0, column=3, padx=(8, 8), sticky="ew")
+
+        self.control_send_button = tk.Button(control_group, text="Send", width=12, command=self.on_send_control_command)
+        self.control_send_button.grid(row=0, column=4, sticky="w")
+
+        tk.Label(control_group, textvariable=self.control_hint_text, anchor="w", bg=GUI_BG_COLOR).grid(
+            row=1,
+            column=0,
+            columnspan=5,
+            sticky="ew",
+            pady=(6, 0),
+        )
+
+        tk.Label(control_group, textvariable=self.control_last_response_text, anchor="w", bg=GUI_BG_COLOR, wraplength=900).grid(
+            row=2,
+            column=0,
+            columnspan=5,
+            sticky="ew",
+            pady=(4, 0),
+        )
+
+        control_group.grid_columnconfigure(3, weight=1)
+
+        self._update_control_payload_state()
+
+    def _build_maintanance_tab(self) -> None:
+        container = tk.Frame(self.maintanance_tab, padx=10, pady=10, bg=GUI_BG_COLOR)
+        container.pack(fill=tk.BOTH, expand=True)
+
+        oat_group = tk.LabelFrame(
+            container,
+            text="Firmware OAT Trigger",
+            padx=8,
+            pady=8,
+            bg=GUI_BG_COLOR,
+        )
+        oat_group.pack(fill=tk.X, expand=False)
+
+        tk.Label(oat_group, text="Server IP:", bg=GUI_BG_COLOR).grid(row=0, column=0, sticky="w")
+        tk.Entry(oat_group, textvariable=self.oat_server_ip, width=22).grid(row=0, column=1, padx=(8, 12), sticky="w")
+        tk.Label(oat_group, text="Port:", bg=GUI_BG_COLOR).grid(row=0, column=2, sticky="w")
+        tk.Entry(oat_group, textvariable=self.oat_server_port, width=8).grid(row=0, column=3, padx=(8, 12), sticky="w")
+        self.oat_start_button = tk.Button(oat_group, text="Start OAT", width=12, command=self.on_oat_start)
+        self.oat_start_button.grid(row=0, column=4, sticky="w")
+        self.oat_defaults_button = tk.Button(oat_group, text="Use Defaults", width=12, command=self.on_oat_use_defaults)
+        self.oat_defaults_button.grid(row=0, column=5, padx=(8, 0), sticky="w")
+
+        tk.Label(
+            oat_group,
+            text="Sends command: OAT=<server_ip>:<port>",
+            anchor="w",
+            bg=GUI_BG_COLOR,
+        ).grid(row=1, column=0, columnspan=6, sticky="w", pady=(6, 0))
+
+        oat_group.grid_columnconfigure(6, weight=1)
 
     def _build_config_groups(self, parent: tk.Widget) -> None:
         groups_row = tk.Frame(parent, bg=GUI_BG_COLOR)
@@ -473,26 +625,74 @@ class Amb82ConfiguratorApp:
         self.sd_listbox.bind("<Double-Button-1>", self.on_sd_item_open)
 
     def _build_status_history(self, parent: tk.Widget) -> None:
-        history_frame = tk.LabelFrame(parent, text="Status History (latest 10)", padx=8, pady=8, bg=GUI_BG_COLOR)
+        history_frame = tk.LabelFrame(parent, text="Status History (latest 200)", padx=8, pady=8, bg=GUI_BG_COLOR)
         history_frame.pack(fill=tk.BOTH, expand=True)
-        self.status_history_list = tk.Listbox(history_frame, height=10)
-        self.status_history_list.pack(fill=tk.BOTH, expand=True)
+
+        history_actions = tk.Frame(history_frame, bg=GUI_BG_COLOR)
+        history_actions.pack(fill=tk.X, pady=(0, 6))
+
+        self.status_copy_all_button = tk.Button(history_actions, text="Copy All", width=12, command=self.on_copy_all_status_history)
+        self.status_copy_all_button.pack(side=tk.RIGHT)
+        self.status_clear_all_button = tk.Button(history_actions, text="Clear All", width=12, command=self.on_clear_status_history)
+        self.status_clear_all_button.pack(side=tk.RIGHT, padx=(0, 8))
+
+        history_list_container = tk.Frame(history_frame, bg=GUI_BG_COLOR)
+        history_list_container.pack(fill=tk.BOTH, expand=True)
+
+        self.status_history_list = tk.Listbox(history_list_container, height=10)
+        self.status_history_list.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self.status_history_list.bind("<Control-c>", self.on_copy_status_history)
+        self.status_history_list.bind("<Control-C>", self.on_copy_status_history)
+
+        self.status_history_scrollbar = tk.Scrollbar(history_list_container, orient=tk.VERTICAL, command=self.status_history_list.yview)
+        self.status_history_scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        self.status_history_list.configure(yscrollcommand=self.status_history_scrollbar.set)
+
+    def on_copy_status_history(self, _event=None) -> str:
+        selected_indices = self.status_history_list.curselection()
+        if not selected_indices:
+            return "break"
+
+        selected_lines = [self.status_history_list.get(index) for index in selected_indices]
+        self.root.clipboard_clear()
+        self.root.clipboard_append("\n".join(selected_lines))
+        self.root.update_idletasks()
+        return "break"
+
+    def on_copy_all_status_history(self) -> None:
+        if not self.status_history:
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append("\n".join(self.status_history))
+        self.root.update_idletasks()
+
+    def on_clear_status_history(self) -> None:
+        self.status_history.clear()
+        self._refresh_status_history_list()
+
+    def _refresh_status_history_list(self) -> None:
+        self.status_history_list.delete(0, tk.END)
+        for item in self.status_history:
+            self.status_history_list.insert(tk.END, item)
+        self.status_history_list.selection_clear(0, tk.END)
+        if self.status_history:
+            self.status_history_list.activate(0)
+        self.status_history_list.yview_moveto(0.0)
 
     def _set_monitor_status(self, text: str) -> None:
-        self.monitor_status_text.set(text)
         self._set_status("Monitoring", "IN PROGRESS", text)
 
     def _set_monitor_expected_ack(self, topic: str) -> None:
         if topic.strip() == "":
-            self.monitor_expected_ack_text.set("Expected ack: -")
+            self.monitor_expected_ack_text.set("-")
         else:
-            self.monitor_expected_ack_text.set(f"Expected ack: {topic}")
+            self.monitor_expected_ack_text.set(topic)
 
     def _set_monitor_last_rx(self, topic: str, payload: str) -> None:
         text_payload = payload.strip().replace("\n", " ").replace("\r", " ")
         if len(text_payload) > 90:
             text_payload = text_payload[:90] + "..."
-        self.monitor_last_rx_text.set(f"Last rx: {topic} | {text_payload}")
+        self.monitor_last_rx_text.set(f"{topic} | {text_payload}")
 
     def _clear_monitor_preview(self) -> None:
         self.monitor_preview_photo = None
@@ -538,6 +738,21 @@ class Amb82ConfiguratorApp:
             except Exception:
                 pass
 
+    def _on_monitor_stream_timeout(self) -> None:
+        with self.monitor_video_lock:
+            self.monitor_video_running = False
+            self.monitor_video_paused = False
+            self.monitor_video_reopen = False
+            self.monitor_stream_url = ""
+
+        self.monitor_video_stop_event.set()
+        self._release_monitor_capture()
+        self._clear_monitor_preview()
+        self.monitor_play_button.config(state=tk.NORMAL)
+        self.monitor_pause_button.config(state=tk.DISABLED)
+        self.monitor_stop_button.config(state=tk.DISABLED)
+        self._set_monitor_status("No video frame for 10 seconds; stream closed. Click Play to retry.")
+
     def _open_monitor_capture(self, rtsp_url: str):
         try:
             import cv2  # type: ignore
@@ -545,9 +760,30 @@ class Amb82ConfiguratorApp:
             self.root.after(0, lambda: messagebox.showerror("RTSP", "OpenCV is not installed. Please install: pip install opencv-python"))
             return None
 
-        capture = cv2.VideoCapture(rtsp_url, cv2.CAP_FFMPEG)
-        if not capture.isOpened():
+        capture = cv2.VideoCapture()
+
+        open_timeout_prop = getattr(cv2, "CAP_PROP_OPEN_TIMEOUT_MSEC", None)
+        if open_timeout_prop is not None:
+            capture.set(open_timeout_prop, float(MONITOR_CAPTURE_OPEN_TIMEOUT_MS))
+
+        read_timeout_prop = getattr(cv2, "CAP_PROP_READ_TIMEOUT_MSEC", None)
+        if read_timeout_prop is not None:
+            capture.set(read_timeout_prop, float(MONITOR_CAPTURE_READ_TIMEOUT_MS))
+
+        opened = capture.open(rtsp_url, cv2.CAP_FFMPEG)
+        if not opened or not capture.isOpened():
+            try:
+                capture.release()
+            except Exception:
+                pass
             return None
+
+        if open_timeout_prop is not None:
+            capture.set(open_timeout_prop, float(MONITOR_CAPTURE_OPEN_TIMEOUT_MS))
+
+        if read_timeout_prop is not None:
+            capture.set(read_timeout_prop, float(MONITOR_CAPTURE_READ_TIMEOUT_MS))
+
         capture.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         return capture
 
@@ -560,12 +796,14 @@ class Amb82ConfiguratorApp:
             return
 
         last_error_time = 0.0
+        last_frame_time = time.time()
+        stream_timeout_reported = False
 
         while not self.monitor_video_stop_event.is_set():
             with self.monitor_video_lock:
                 paused = self.monitor_video_paused
                 should_reopen = self.monitor_video_reopen
-                stream_url = self.monitor_rtsp_url.get().strip()
+                stream_url = self.monitor_stream_url.strip()
                 capture = self.monitor_video_capture
 
             if not stream_url:
@@ -577,6 +815,11 @@ class Amb82ConfiguratorApp:
                 self.root.after(0, lambda: self._set_monitor_status(f"Opening stream: {stream_url}"))
                 opened_capture = self._open_monitor_capture(stream_url)
                 if opened_capture is None:
+                    if (time.time() - last_frame_time) >= MONITOR_NO_FRAME_TIMEOUT_SECONDS:
+                        if not stream_timeout_reported:
+                            stream_timeout_reported = True
+                            self.root.after(0, self._on_monitor_stream_timeout)
+                        break
                     now = time.time()
                     if now - last_error_time > 1.0:
                         last_error_time = now
@@ -594,6 +837,11 @@ class Amb82ConfiguratorApp:
 
             ok, frame = capture.read()
             if not ok or frame is None:
+                if (time.time() - last_frame_time) >= MONITOR_NO_FRAME_TIMEOUT_SECONDS:
+                    if not stream_timeout_reported:
+                        stream_timeout_reported = True
+                        self.root.after(0, self._on_monitor_stream_timeout)
+                    break
                 now = time.time()
                 if now - last_error_time > 1.0:
                     last_error_time = now
@@ -602,6 +850,7 @@ class Amb82ConfiguratorApp:
                 time.sleep(0.3)
                 continue
 
+            last_frame_time = time.time()
             self._schedule_monitor_frame(frame)
             time.sleep(0.01)
 
@@ -680,16 +929,18 @@ class Amb82ConfiguratorApp:
         return match.group(1).strip().strip("\"").strip("'")
 
     def _start_monitor_playback_from_url(self, rtsp_url: str) -> None:
-        self.monitor_rtsp_url.set(rtsp_url)
+        self.monitor_stream_url = rtsp_url
         with self.monitor_video_lock:
             self.monitor_video_running = True
             self.monitor_video_paused = False
             self.monitor_video_reopen = True
+            self.monitor_last_autostart_url = rtsp_url
+            self.monitor_last_autostart_ts = time.time()
         self._ensure_monitor_video_thread()
         self.monitor_play_button.config(state=tk.DISABLED)
         self.monitor_pause_button.config(state=tk.NORMAL)
         self.monitor_stop_button.config(state=tk.NORMAL)
-        self._set_monitor_status("Playing...")
+        self._set_monitor_status(f"Playing stream: {rtsp_url}")
 
     def _is_ringbell_topic(self, topic: str) -> bool:
         ringbell_suffix = self.config_vars["topic.bell"].get().strip()
@@ -715,13 +966,21 @@ class Amb82ConfiguratorApp:
             return publish_sent_topics, publish_failed_topics
 
         ack_suffix = self.config_vars["topic.sub_bell_ack"].get().strip()
-        if ack_suffix == "":
-            return publish_sent_topics, publish_failed_topics
+        ack_topic_variants: list[str] = []
 
-        ack_topic = self._build_host_topic(ack_suffix)
-        ack_topic_variants = self._build_subscribe_variants(ack_topic)
-        if not ack_topic_variants:
-            ack_topic_variants = [ack_topic]
+        candidate_topics: list[str] = [self._build_host_topic("ringbell_Ack")]
+        if ack_suffix:
+            candidate_topics.insert(0, self._build_host_topic(ack_suffix))
+
+        seen_topics: set[str] = set()
+        for topic_name in candidate_topics:
+            variants = self._build_subscribe_variants(topic_name)
+            if not variants:
+                variants = [topic_name]
+            for variant_name in variants:
+                if variant_name not in seen_topics:
+                    seen_topics.add(variant_name)
+                    ack_topic_variants.append(variant_name)
 
         for topic_name in ack_topic_variants:
             publish_result = self.mqtt_client.publish(topic_name, "ack", qos=1)
@@ -836,6 +1095,9 @@ class Amb82ConfiguratorApp:
             self.monitor_video_running = False
             self.monitor_video_paused = False
             self.monitor_video_reopen = False
+            self.monitor_stream_url = ""
+            self.monitor_last_autostart_url = ""
+            self.monitor_last_autostart_ts = 0.0
         self.monitor_waiting_for_ack = False
         self.monitor_expected_ack_topic = ""
         self.monitor_expected_ack_suffix = ""
@@ -915,29 +1177,45 @@ class Amb82ConfiguratorApp:
                 def on_message(_client, _userdata, msg):
                     payload = msg.payload.decode(errors="replace").strip()
                     self.root.after(0, lambda: self._set_monitor_last_rx(msg.topic, payload))
-                    self.root.after(0, lambda: self._set_monitor_status(f"MQTT rx: {msg.topic}"))
+                    rtsp_url = self._extract_rtsp_url_from_payload(payload)
+                    if rtsp_url:
+                        self.root.after(
+                            0,
+                            lambda: self._set_status("Monitoring", "IN PROGRESS", f"RTSP URL received on {msg.topic}: {rtsp_url}"),
+                        )
+                    else:
+                        self.root.after(0, lambda: self._set_monitor_status(f"MQTT rx: {msg.topic}"))
 
                     if self._is_ringbell_topic(msg.topic):
-                        rtsp_url = self._extract_rtsp_url_from_payload(payload)
                         if rtsp_url == "":
-                            self.root.after(0, lambda: self._set_monitor_status("Ringbell received but payload has no RTSP URL"))
+                            self.root.after(0, lambda: self._set_monitor_status(f"Ringbell received on {msg.topic} without RTSP URL"))
+                            return
+
+                        ack_sent_topics, ack_failed_topics = self._publish_ringbell_ack()
+                        with self.monitor_video_lock:
+                            is_duplicate_restart = (
+                                self.monitor_video_running
+                                and self.monitor_stream_url.strip() == rtsp_url
+                                and self.monitor_last_autostart_url == rtsp_url
+                                and (time.time() - self.monitor_last_autostart_ts) < MONITOR_RINGBELL_DEDUP_SECONDS
+                            )
+
+                        if is_duplicate_restart:
                             self.root.after(
                                 0,
-                                lambda: messagebox.showwarning(
-                                    "Monitoring",
-                                    f"Ringbell received on {msg.topic}, but payload has no valid RTSP URL.",
+                                lambda: self._set_monitor_status(
+                                    f"Ringbell received; duplicate RTSP URL within {MONITOR_RINGBELL_DEDUP_SECONDS:.0f}s, skipping restart"
                                 ),
                             )
                             return
 
-                        ack_sent_topics, ack_failed_topics = self._publish_ringbell_ack()
                         if ack_sent_topics and ack_failed_topics:
                             self.root.after(
                                 0,
                                 lambda: self._set_monitor_status(
                                     (
                                         f"Ringbell received; sent ack on {', '.join(ack_sent_topics)} "
-                                        f"(failed: {', '.join(ack_failed_topics)}); starting stream"
+                                        f"(failed: {', '.join(ack_failed_topics)}); starting stream {rtsp_url}"
                                     )
                                 ),
                             )
@@ -945,19 +1223,18 @@ class Amb82ConfiguratorApp:
                             self.root.after(
                                 0,
                                 lambda: self._set_monitor_status(
-                                    f"Ringbell received; sent ack on {', '.join(ack_sent_topics)}; starting stream"
+                                    f"Ringbell received; sent ack on {', '.join(ack_sent_topics)}; starting stream {rtsp_url}"
                                 ),
                             )
                         elif ack_failed_topics:
                             self.root.after(
                                 0,
                                 lambda: self._set_monitor_status(
-                                    f"Ringbell received; failed ack on {', '.join(ack_failed_topics)}; starting stream"
+                                    f"Ringbell received; failed ack on {', '.join(ack_failed_topics)}; starting stream {rtsp_url}"
                                 ),
                             )
                         else:
-                            self.root.after(0, lambda: self._set_monitor_status("Ringbell received; starting stream"))
-
+                            self.root.after(0, lambda: self._set_monitor_status(f"Ringbell received; starting stream {rtsp_url}"))
                         self.root.after(0, lambda: self._start_monitor_playback_from_url(rtsp_url))
                         return
 
@@ -973,19 +1250,11 @@ class Amb82ConfiguratorApp:
                         self.monitor_waiting_for_ack
                         and (is_full_topic_match or is_suffix_match)
                     ):
-                        rtsp_url = self._extract_rtsp_url_from_payload(payload)
                         if rtsp_url == "":
-                            self.root.after(0, lambda: self._set_monitor_status("Ack received but payload has no RTSP URL"))
-                            self.root.after(
-                                0,
-                                lambda: messagebox.showwarning(
-                                    "Monitoring",
-                                    f"Ack received on {msg.topic}, but payload has no valid RTSP URL.",
-                                ),
-                            )
+                            self.root.after(0, lambda: self._set_monitor_status(f"Ack received on {msg.topic} without RTSP URL"))
                             return
                         self.monitor_waiting_for_ack = False
-                        self.root.after(0, lambda: self._set_monitor_status(f"Ack received on {msg.topic}; starting stream"))
+                        self.root.after(0, lambda: self._set_monitor_status(f"Ack received on {msg.topic}; starting stream {rtsp_url}"))
                         self.root.after(0, lambda: self._start_monitor_playback_from_url(rtsp_url))
                         return
 
@@ -1225,12 +1494,10 @@ class Amb82ConfiguratorApp:
         timestamp = datetime.now().strftime("%H:%M:%S")
         entry = f"[{timestamp}] {action} {display_result} - {message}"
         self.status_history.append(entry)
-        if len(self.status_history) > 10:
-            self.status_history = self.status_history[-10:]
+        if len(self.status_history) > 200:
+            self.status_history = self.status_history[-200:]
 
-        self.status_history_list.delete(0, tk.END)
-        for item in self.status_history:
-            self.status_history_list.insert(tk.END, item)
+        self._refresh_status_history_list()
 
     def _set_connected_ui_state(self, is_connected: bool) -> None:
         self.connected = is_connected
@@ -1244,6 +1511,134 @@ class Amb82ConfiguratorApp:
         self.clear_button.config(state=dependent_state)
         self.sd_browse_button.config(state=dependent_state)
         self.sd_up_button.config(state=dependent_state)
+        self.oat_start_button.config(state=dependent_state)
+        self.control_send_button.config(state=dependent_state)
+
+    def on_oat_start(self) -> None:
+        self._set_status("OAT", "IN PROGRESS", "validating OAT target")
+        if not self.connected:
+            self._set_status("OAT", "FAILED", "connect first")
+            messagebox.showwarning("OAT", "Click Connect first.")
+            return
+
+        server_ip = self.oat_server_ip.get().strip()
+        port_text = self.oat_server_port.get().strip()
+
+        if server_ip == "":
+            self._set_status("OAT", "FAILED", "server ip is empty")
+            messagebox.showwarning("OAT", "Server IP is required.")
+            return
+
+        if not port_text.isdigit():
+            self._set_status("OAT", "FAILED", "port must be numeric")
+            messagebox.showwarning("OAT", "Port must be numeric.")
+            return
+
+        port = int(port_text)
+        if port <= 0 or port > 65535:
+            self._set_status("OAT", "FAILED", "port out of range")
+            messagebox.showwarning("OAT", "Port must be in range 1-65535.")
+            return
+
+        command = f"OAT={server_ip}:{port}"
+        self._set_status("OAT", "IN PROGRESS", f"sending {command}")
+        try:
+            response = self._send_command(command, "OAT")
+        except socket.timeout:
+            self._set_status("OAT", "FAILED", "timeout while waiting for board")
+            messagebox.showerror("OAT", "No TCP response from board during OAT trigger.")
+            return
+        except OSError as exc:
+            self._set_status("OAT", "FAILED", f"network error: {exc}")
+            messagebox.showerror("OAT", f"Network error: {exc}")
+            return
+        except ValueError as exc:
+            self._set_status("OAT", "FAILED", str(exc))
+            messagebox.showwarning("OAT", str(exc))
+            return
+
+        normalized = response.strip().upper()
+        if normalized in ("OAT:STARTED", "OAT:ACTIVE"):
+            self._set_status("OAT", "PASS", response)
+            messagebox.showinfo("OAT", f"Board response: {response}")
+        else:
+            self._set_status("OAT", "FAILED", f"board response: {response}")
+            messagebox.showerror("OAT", f"Unexpected board response: {response}")
+
+    def _update_control_payload_state(self) -> None:
+        selected_command = self.control_command.get().strip()
+        needs_payload = selected_command in CONTROL_COMMANDS_WITH_PAYLOAD
+        if needs_payload:
+            self.control_payload_entry.config(state=tk.NORMAL)
+            if selected_command == "CFGWRITE=":
+                self.control_hint_text.set("Payload required. Example: wifi.ssid=MyWiFi;wifi.pass=12345678")
+            elif selected_command == "PLAY":
+                self.control_hint_text.set("Payload required. Example: doorBell.mp3")
+            else:
+                self.control_hint_text.set("Payload required")
+        else:
+            self.control_payload.set("")
+            self.control_payload_entry.config(state=tk.DISABLED)
+            self.control_hint_text.set("No payload needed")
+
+    def on_control_command_changed(self, _event=None) -> None:
+        self._update_control_payload_state()
+
+    def on_send_control_command(self) -> None:
+        self._set_status("Control", "IN PROGRESS", "validating command")
+        if not self.connected:
+            self._set_status("Control", "FAILED", "connect first")
+            messagebox.showwarning("Control", "Click Connect first.")
+            return
+
+        selected_command = self.control_command.get().strip()
+        payload = self.control_payload.get().strip()
+
+        if selected_command == "":
+            self._set_status("Control", "FAILED", "command is empty")
+            messagebox.showwarning("Control", "Select a command.")
+            return
+
+        if selected_command in CONTROL_COMMANDS_WITH_PAYLOAD and payload == "":
+            self._set_status("Control", "FAILED", "payload is empty")
+            messagebox.showwarning("Control", "Payload is required for selected command.")
+            return
+
+        if selected_command == "PLAY":
+            command = f"PLAY={payload}"
+        elif selected_command.endswith("="):
+            command = f"{selected_command}{payload}"
+        else:
+            command = selected_command
+
+        self._set_status("Control", "IN PROGRESS", f"sending {command}")
+        try:
+            response = self._send_command(command, "Control")
+        except socket.timeout:
+            self._set_status("Control", "FAILED", "timeout while waiting for board")
+            messagebox.showerror("Control", "No TCP response from board.")
+            return
+        except OSError as exc:
+            self._set_status("Control", "FAILED", f"network error: {exc}")
+            messagebox.showerror("Control", f"Network error: {exc}")
+            return
+        except ValueError as exc:
+            self._set_status("Control", "FAILED", str(exc))
+            messagebox.showwarning("Control", str(exc))
+            return
+
+        display_response = response if len(response) <= 200 else (response[:200] + "...")
+        self.control_last_response_text.set(f"Last response: {display_response}")
+        if response.strip().upper() == "NOK":
+            self._set_status("Control", "FAILED", f"board response: {display_response}")
+            messagebox.showwarning("Control", f"Board response: {response}")
+        else:
+            self._set_status("Control", "PASS", f"board response: {display_response}")
+
+    def on_oat_use_defaults(self) -> None:
+        self.oat_server_ip.set("192.168.3.14")
+        self.oat_server_port.set("3000")
+        self._set_status("OAT", "PASS", "default OAT target applied")
 
     def _get_network_settings(self) -> tuple[str, int, float, int]:
         ip = self.board_ip.get().strip()

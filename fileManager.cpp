@@ -227,6 +227,11 @@ void textToSpeech(String FName, String tMsg)
     txtMsg = tMsg;
     isAudioBusy = true;
   }
+  else{
+    Serial.println("File available");
+  }    
+  playMP3(Mp3FName); 
+  isAudioBusy=false;  
 }
 
 void textToSpeechLoop()

@@ -39,6 +39,44 @@ Supported keys:
 - `topic.sub_bell_ack`
 - `topic.will`
 
+## OAT/OTA firmware update (AMB82)
+
+Firmware supports console-triggered OTA/OAT mode using the AMB82 `OTA.h` library.
+
+### Console commands
+
+- `OAT` or `OTA`
+	- Starts OTA mode with default server: `192.168.3.14:3000`
+
+- `OAT=<server_ip>`
+	- Starts OTA mode with custom server IP and default port `3000`
+
+- `OAT=<server_ip>:<port>`
+- `OAT=<server_ip>,<port>`
+	- Starts OTA mode with custom server IP and port
+
+Examples:
+
+- `OAT`
+- `OAT=192.168.12.50`
+- `OAT=192.168.12.50:3000`
+
+### Runtime behavior after OAT starts
+
+- Upgrade mode starts only after console command.
+- All other application tasks are suspended.
+- LED task stays active to show update state:
+	- **Blinking RED** while OTA is in progress.
+	- **Solid RED** when OTA reaches completed state.
+- Device remains in upgrade-only state until reboot/power cycle.
+
+### AMB82 tool requirements
+
+Before compiling/uploading firmware that uses OTA:
+
+- Arduino Tools -> **NN Model Load From** -> **SD Card**
+- Arduino Tools -> **OTA Mode** -> **Enable**
+
 ## PC Configuration Tool (Python)
 
 A desktop utility is available at [amb82_configurator.py](amb82_configurator.py) to configure user settings from a PC.

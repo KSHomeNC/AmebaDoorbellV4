@@ -3,6 +3,7 @@
 #include <string.h>
 
 extern void cameraReStart();
+extern void cameraReleaseFromCaller();
 extern void triggeredWD( unsigned long time_ms);
 extern String getRstpLink();
 MQTTManager *mqttMgr;
@@ -51,6 +52,7 @@ void MQTTManager::unlockClient() {
 
 void MQTTManager :: handleStartMessage(const char* message)
 {
+  rtspSessionActive = true;
   char buff[96] = {0};
 
     String link = getRstpLink();
@@ -83,6 +85,13 @@ void MQTTManager :: handleStartMessage(const char* message)
 }
 void MQTTManager :: handleRTSPStop(const char* message)
 {
+    if (!rtspSessionActive) {
+      Serial.println("Ignoring RTSP stop: no active RTSP session.");
+      return;
+    }
+
+    rtspSessionActive = false;
+    cameraReleaseFromCaller();
     Serial.print("Vedio Streming Stop: ");    
 #if MQTT_PUBSUB_LOGS_ENABLE
   Serial.print("Publishing RTSP stop ACK on topic: ");
