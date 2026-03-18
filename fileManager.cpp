@@ -1,7 +1,7 @@
+
+
 #include "fileManager.h"
 #include "Arduino.h"
-
-
 #include"AmebaFatFS.h"
 #include "GenAI.h"
 
@@ -12,17 +12,33 @@ String rootPath="";
 String Mp3FName = "";
 String txtMsg = "";
 
+typedef struct {
+  String filename;
+	uint32_t filesize;
+	File file;
+	bool open;
+} FWFileTransferState;
+
+FWFileTransferState g_fw_transfer;
+
+
+
 void fsBegin(){
   fs.begin();
   delay(1000); // give some time to initialized
   const char* detectedRoot = fs.getRootPath();
   if (fs.status() && detectedRoot != nullptr && detectedRoot[0] != '\0') {
     rootPath = String(detectedRoot);
+    g_fw_transfer.open = false;
+    g_fw_transfer.filesize = 0;
+    g_fw_transfer.filename = "";
+    g_fw_transfer.file = 0;
   } else {
     rootPath = "";
     Serial.println("SD not ready. Running without SD root path.");
   }
  }
+ 
 bool fileRemove( String fname){
   if (fs.status()){    
    return fs.remove(rootPath + fname);
@@ -42,6 +58,11 @@ int fileRead(String fname, unsigned char* buff, int size){
     }
   }
   return len;
+}
+// Write a chunk to a file at a given offset (create or append)
+int fileChunkWrite(String fname, uint32_t offset, unsigned char* buff, int size) {
+  
+  return 0;
 }
 
 int fileReadChunk(String fname, uint32_t offset, unsigned char* buff, int size){
@@ -77,16 +98,17 @@ int fileReadChunk(String fname, uint32_t offset, unsigned char* buff, int size){
 
 int fileWrite( String fname, unsigned char* buff, int size){
   int len =0;
-
-  if (fs.status()){   
-    File file = fs.open(rootPath + fname);
-    if( file ){
-      len = file.write(buff, size);  
-      file.close();
+  if (fs.status()){    
+    File file = fs.open(rootPath + fname, FA_CREATE_ALWAYS | FA_WRITE);
+    if( file){
+      len = file.write((const uint8_t*)buff, size); 
+      file.close(); 
     }
   }
   return len;
 }
+
+
 
 String getRootPath(){  
   const char* detectedRoot = fs.getRootPath();
@@ -108,7 +130,8 @@ static bool isDirectoryEntryPath(const String& parentPath, const String& entryNa
   }
 
   int dotIndex = cleanName.lastIndexOf('.');
-  if (dotIndex <= 0 || dotIndex == (cleanName.length() - 1)) {
+  unsigned int clen = cleanName.length();
+  if (dotIndex <= 0 || (dotIndex >= 0 && static_cast<unsigned int>(dotIndex) == clen - 1)) {
     return true;
   }
 
@@ -265,3 +288,62 @@ void playMP3(String filename)
   }
 
 }
+
+//============================ Firmware upgrade protocol section start ==============================
+
+bool startFWFileTransfer(String fname, uint32_t filesize) {
+  bool ret = false;
+  if (g_fw_transfer.open) {
+    g_fw_transfer.file.close();
+    g_fw_transfer.open = false;
+  }
+  g_fw_transfer.filesize = filesize;
+  g_fw_transfer.filename = fname;
+  g_fw_transfer.file = fs.open(rootPath + fname);
+  g_fw_transfer.open = g_fw_transfer.file ? true : false;
+  if (g_fw_transfer.open) {
+    ret = true;
+    Serial.print("Started FW file transfer: ");
+    Serial.print(fname);
+    Serial.print(", size: ");
+    Serial.println(filesize);
+  } else {
+    Serial.println("Failed to start FW file transfer");
+  }
+  return ret;
+}
+
+int fwFileWrite(const char* data, int dataLen) {
+  if (!g_fw_transfer.open || !g_fw_transfer.file) {
+    Serial.println("FW file not open for writing");
+    return 0;
+  }
+  int written = g_fw_transfer.file.write((const uint8_t*)data, dataLen);
+  Serial.print("written = ");
+  Serial.println(written);
+  Serial.print("expected dataLen = ");
+  Serial.println(dataLen);
+  return (written == dataLen) ? dataLen : written;
+}
+
+void fwFileCompleted() {
+  if (g_fw_transfer.open && g_fw_transfer.file) {
+    g_fw_transfer.file.close();
+  }
+  g_fw_transfer.open = false;
+  // Here you can add any post-processing needed after the firmware file is fully received
+} 
+
+bool runFirmwareUpgrade() {
+  // This function should implement the actual firmware upgrade logic, such as verifying the received file, flashing it, etc.
+  // For demonstration, we will just print a message and return true to indicate success.
+  Serial.println("Running firmware upgrade with received file...");
+  // Add your firmware upgrade implementation here
+  if(fs.status()){
+    String fullPath = String(fs.getRootPath()) + g_fw_transfer.filename;
+    File file;
+    file.sdstartota(fullPath.c_str());  
+  }
+    return true;
+}
+//============================ Firmware upgrade protocol section End ==============================

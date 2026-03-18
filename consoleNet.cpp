@@ -1,3 +1,4 @@
+
 #include <WiFi.h>
 #include <WiFiUdp.h>
 #include <Arduino.h>
@@ -5,7 +6,7 @@
 #include "consoleNet.h"
 #include "userConfig.h"
 
-char rxBuff[256];
+char rxBuff[1200];
 
 #if CONSOLE_NET_ENABLE_TCP
 WiFiServer* TcpServer = nullptr;
@@ -134,7 +135,7 @@ void consoleNet::processConsoleInput(const String& rawInputInput)
     } else {
       sendResponse((char*)"CFGWRITE:NOK", 12);
     }
-  }
+  } 
   else {
     if (callBack) {
       if (inputParam.length() > 0) {
@@ -157,6 +158,7 @@ void consoleNet::consoleNetHandler(void)
     return;
   }
 
+
 #if CONSOLE_NET_ENABLE_TCP
   WiFiClient client = (TcpServer != nullptr) ? TcpServer->available() : WiFiClient();
   if (client && client.connected()) {
@@ -170,7 +172,46 @@ void consoleNet::consoleNetHandler(void)
         Serial.println(n);
         TcpClient = client;
         lastRequestWasTcp = true;
-        processConsoleInput(String(rxBuff));
+        // Binary-safe FWRITE handler
+        if (n > 7 && strncmp(rxBuff, "FWRITE=", 7) == 0) {
+          // Find the first and second '|' in ASCII header
+          int sep1 = -1, sep2 = -1;
+          for (int i = 7; i < n; ++i) {
+            if (rxBuff[i] == '|') {
+              if (sep1 < 0) sep1 = i;
+              else { sep2 = i; break; }
+            }
+          }
+          if (sep1 > 0 && sep2 > sep1) {
+            // Parse chunk_id and dataLen
+            String chunkIdStr = String(rxBuff + 7).substring(0, sep1 - 7);
+            String dataLenStr = String(rxBuff + sep1 + 1).substring(0, sep2 - sep1 - 1);
+            int chunk_id = chunkIdStr.toInt();
+            int dataLen = dataLenStr.toInt();
+            int dataStart = sep2 + 1;
+            if (dataLen > 0 && (dataStart + dataLen) <= n) {
+              // Call the firmware handler directly (simulate input string)
+              String fakeInput = String("FWRITE=") + chunkIdStr + "|" + dataLenStr + "|";
+              // Copy binary data to global buffer if needed
+              extern char fileReadChunkBuf[];
+              memcpy(fileReadChunkBuf, rxBuff + dataStart, dataLen);
+              // Call the handler (simulate as if input string was parsed)
+              if (callBack) {
+                callBack(fakeInput); // The handler will use fileReadChunkBuf for binary data
+              }
+              break;
+            } else {
+              sendResponse((char*)"NOK4", 4);
+              break;
+            }
+          } else {
+            sendResponse((char*)"NOK1", 4);
+            break;
+          }
+        } else {
+          // Non-binary commands: treat as text
+          processConsoleInput(String(rxBuff));
+        }
         break;
       }
       delay(2);
@@ -225,5 +266,31 @@ int consoleNet::sendResponse(char* res, int len)
   }
 #endif
 
+  return -1;
+}
+
+// Receives binary data from the client (TCP/UDP), up to len bytes, with a timeout
+int consoleNet::receiveResponse(uint8_t* buf, int len, unsigned long timeoutMs) {
+  if (!isStarted || len <= 0) {
+    return -1;
+  }
+  int received = 0;
+  unsigned long start = millis();
+#if CONSOLE_NET_ENABLE_TCP
+  if (lastRequestWasTcp && TcpClient && TcpClient.connected()) {
+    while (received < len && (millis() - start) < timeoutMs) {
+      int n = TcpClient.read(buf + received, len - received);
+      if (n > 0) {
+        received += n;
+      } else {
+        delay(2);
+      }
+    }
+    return received;
+  }
+#endif
+#if CONSOLE_NET_ENABLE_UDP
+  // Not implemented for UDP (not used for file upload)
+#endif
   return -1;
 }

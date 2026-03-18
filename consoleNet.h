@@ -27,6 +27,7 @@ class consoleNet{
 
     void setCallback (consoleNetCallback cb);
     int sendResponse(char* res, int len);
+    int receiveResponse(uint8_t* buf, int len, unsigned long timeoutMs = 2000);
     void consoleNetLoop();
 };
 

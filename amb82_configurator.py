@@ -492,32 +492,200 @@ class Amb82ConfiguratorApp:
         container = tk.Frame(self.maintanance_tab, padx=10, pady=10, bg=GUI_BG_COLOR)
         container.pack(fill=tk.BOTH, expand=True)
 
-        oat_group = tk.LabelFrame(
+
+        # Firmware File Transfer UI
+
+        fw_transfer_group = tk.LabelFrame(
             container,
-            text="Firmware OAT Trigger",
+            text="Firmware File Transfer",
             padx=8,
             pady=8,
             bg=GUI_BG_COLOR,
         )
-        oat_group.pack(fill=tk.X, expand=False)
+        fw_transfer_group.pack(fill=tk.X, expand=False, pady=(16, 0))
 
-        tk.Label(oat_group, text="Server IP:", bg=GUI_BG_COLOR).grid(row=0, column=0, sticky="w")
-        tk.Entry(oat_group, textvariable=self.oat_server_ip, width=22).grid(row=0, column=1, padx=(8, 12), sticky="w")
-        tk.Label(oat_group, text="Port:", bg=GUI_BG_COLOR).grid(row=0, column=2, sticky="w")
-        tk.Entry(oat_group, textvariable=self.oat_server_port, width=8).grid(row=0, column=3, padx=(8, 12), sticky="w")
-        self.oat_start_button = tk.Button(oat_group, text="Start OAT", width=12, command=self.on_oat_start)
-        self.oat_start_button.grid(row=0, column=4, sticky="w")
-        self.oat_defaults_button = tk.Button(oat_group, text="Use Defaults", width=12, command=self.on_oat_use_defaults)
-        self.oat_defaults_button.grid(row=0, column=5, padx=(8, 0), sticky="w")
+        self.fw_file_path = tk.StringVar()
+        tk.Label(fw_transfer_group, text="Select FW file:", bg=GUI_BG_COLOR).grid(row=0, column=0, sticky="w")
+        fw_entry = tk.Entry(fw_transfer_group, textvariable=self.fw_file_path, width=40, state="readonly")
+        fw_entry.grid(row=0, column=1, padx=(8, 0), sticky="w")
+        fw_browse_btn = tk.Button(fw_transfer_group, text="Browse", command=self.on_fw_browse)
+        fw_browse_btn.grid(row=0, column=2, padx=(8, 0), sticky="w")
 
-        tk.Label(
-            oat_group,
-            text="Sends command: OAT=<server_ip>:<port>",
-            anchor="w",
-            bg=GUI_BG_COLOR,
-        ).grid(row=1, column=0, columnspan=6, sticky="w", pady=(6, 0))
+        fw_upload_btn = tk.Button(fw_transfer_group, text="Upload", command=self._start_fw_upload_thread)
+        fw_upload_btn.grid(row=0, column=3, padx=(8, 0), sticky="w")
 
-        oat_group.grid_columnconfigure(6, weight=1)
+
+        # Progress bar for firmware upload (always present)
+        self.fw_progress = tk.DoubleVar(value=0.0)
+        self.fw_progress_bar = ttk.Progressbar(fw_transfer_group, variable=self.fw_progress, maximum=100, length=320)
+        self.fw_progress_bar.grid(row=2, column=0, columnspan=4, sticky="ew", pady=(8, 0), padx=(0, 8))
+
+        # Upgrade button to send OTA command after upload
+        self.fw_upgrade_btn = tk.Button(fw_transfer_group, text="Upgrade", command=self._on_fw_upgrade)
+        self.fw_upgrade_btn.grid(row=0, column=4, padx=(8, 0), sticky="w")
+
+    def _start_fw_upload_thread(self):
+        import threading
+        threading.Thread(target=self._fw_upload_worker, daemon=True).start()
+
+    def _fw_upload_worker(self):
+        # All GUI updates must be done via self.root.after
+        def set_status(text):
+            self.root.after(0, lambda: self.status_text.set(text))
+        def set_progress(val):
+            self.root.after(0, lambda: self.fw_progress.set(val))
+            self.root.after(0, self.fw_progress_bar.update_idletasks)
+        fw_path = self.fw_file_path.get()
+        if not fw_path:
+            set_status("Status: No firmware file selected.")
+            return
+        try:
+            with open(fw_path, "rb") as f:
+                fw_data = f.read()
+            board_fname = "/" + Path(fw_path).name
+            total_size = len(fw_data)
+            # Send FWSTART command first
+            fwstart_cmd = f"FWSTART={board_fname}|{total_size}"
+            fwstart_resp = self._send_binary_command_with_data(fwstart_cmd, b"", "FW Start")
+            if fwstart_resp != b"OK":
+                set_status(f"Status: Board rejected FWSTART: {fwstart_resp}")
+                return
+            # Send FWRITE chunks
+            chunk_size = 1024
+            offset = 0
+            chunk_id = 0
+            set_progress(0)
+            while offset < total_size:
+                chunk = fw_data[offset:offset+chunk_size]
+                cmd = f"FWRITE={chunk_id}|{len(chunk)}|"
+                resp = self._send_binary_command_with_data(cmd, chunk, f"FW Write chunk {chunk_id}")
+                if resp != b"OK":
+                    set_status(f"Status: Board rejected FWRITE at chunk {chunk_id}: {resp}")
+                    set_progress(0)
+                    return
+                offset += len(chunk)
+                chunk_id += 1
+                progress = (offset / total_size) * 100
+                set_progress(progress)
+            set_progress(100)
+            set_status(f"Status: Firmware file '{fw_path}' uploaded to board root folder '/' (OK).")
+        except Exception as e:
+            set_status(f"Status: Upload failed: {e}")
+        finally:
+            set_progress(0)
+
+    def _on_fw_upgrade(self):
+        fw_path = self.fw_file_path.get()
+        if not fw_path:
+            self.status_text.set("Status: No firmware file selected.")
+            return
+        board_fname = "/" + Path(fw_path).name
+        ota_cmd = f"OAT={board_fname}"
+        try:
+            ota_resp = self._send_command(ota_cmd, "OTA Trigger")
+            if ota_resp.strip() == b"OAT:STARTED":
+                self.status_text.set(f"Status: OTA started (OAT:STARTED).")
+            else:
+                self.status_text.set(f"Status: OTA trigger failed: {ota_resp}")
+        except Exception as e:
+            self.status_text.set(f"Status: OTA trigger failed: {e}")
+
+        # (Progress bar and label are now created in _build_maintanance_tab)
+
+    def on_fw_browse(self):
+        import tkinter.filedialog
+        file_path = tkinter.filedialog.askopenfilename(
+            title="Select Firmware File",
+            filetypes=[("Firmware Files", "*.bin;*.fw;*.hex"), ("All Files", "*.*")],
+        )
+        if file_path:
+            self.fw_file_path.set(file_path)
+
+    def on_fw_upload(self):
+        fw_path = self.fw_file_path.get()
+        if not fw_path:
+            self.status_text.set("Status: No firmware file selected.")
+            return
+        try:
+            with open(fw_path, "rb") as f:
+                fw_data = f.read()
+            board_fname = "/" + Path(fw_path).name
+            total_size = len(fw_data)
+            # Send FWSTART command first
+            fwstart_cmd = f"FWSTART={board_fname}|{total_size}"
+            fwstart_resp = self._send_binary_command_with_data(fwstart_cmd, b"", "FW Start")
+            if fwstart_resp != b"OK":
+                raise ValueError(f"Board rejected FWSTART: {fwstart_resp}")
+            # Send FWRITE chunks
+            chunk_size = 1024
+            offset = 0
+            chunk_id = 0
+            self.fw_progress.set(0)
+            self.fw_progress_bar.update_idletasks()
+            while offset < total_size:
+                chunk = fw_data[offset:offset+chunk_size]
+                cmd = f"FWRITE={chunk_id}|{len(chunk)}|"
+                resp = self._send_binary_command_with_data(cmd, chunk, f"FW Write chunk {chunk_id}")
+                if resp != b"OK":
+                    raise ValueError(f"Board rejected FWRITE at chunk {chunk_id}: {resp}")
+                offset += len(chunk)
+                chunk_id += 1
+                progress = (offset / total_size) * 100
+                self.fw_progress.set(progress)
+                self.fw_progress_bar.update_idletasks()
+            self.fw_progress.set(100)
+            self.fw_progress_bar.update_idletasks()
+            # After successful upload, send OTA command to board to trigger upgrade from SD
+            ota_cmd = f"OAT={board_fname}"
+            ota_resp = self._send_command(ota_cmd, "OTA Trigger")
+            if ota_resp.strip() == b"OAT:STARTED":
+                self.status_text.set(f"Status: Firmware uploaded and OTA started (OAT:STARTED).")
+            else:
+                self.status_text.set(f"Status: Firmware uploaded, but OTA trigger failed: {ota_resp}")
+        except Exception as e:
+            self.status_text.set(f"Status: Upload failed: {e}")
+        finally:
+            self.fw_progress.set(0)
+            self.fw_progress_bar.update_idletasks()
+
+
+    def _send_binary_command_with_data(self, command: str, data: bytes, action_label: str) -> bytes:
+        ip, port, timeout_seconds, retries = self._get_network_settings()
+        payload = command.encode("utf-8") + data
+        last_timeout = None
+        total_attempts = retries + 1
+        for attempt in range(1, total_attempts + 1):
+            self._set_status(action_label, "IN PROGRESS", f"attempt {attempt}/{total_attempts} (tcp)")
+            try:
+                with socket.create_connection((ip, port), timeout=timeout_seconds) as sock:
+                    sock.settimeout(timeout_seconds)
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    sock.sendall(payload)
+                    try:
+                        sock.shutdown(socket.SHUT_WR)
+                    except OSError:
+                        pass
+                    response_bytes = bytearray()
+                    while True:
+                        try:
+                            chunk = sock.recv(MAX_RESPONSE_BYTES)
+                            if not chunk:
+                                break
+                            response_bytes.extend(chunk)
+                            if len(chunk) < MAX_RESPONSE_BYTES:
+                                break
+                        except OSError as exc:
+                            if getattr(exc, "winerror", None) == 10054:
+                                if response_bytes:
+                                    break
+                                raise socket.timeout("Connection reset before response data") from exc
+                            raise
+                    return bytes(response_bytes)
+            except socket.timeout as exc:
+                last_timeout = exc
+        if last_timeout is not None:
+            raise last_timeout
+        raise socket.timeout("No response from board")
 
     def _build_config_groups(self, parent: tk.Widget) -> None:
         groups_row = tk.Frame(parent, bg=GUI_BG_COLOR)
@@ -1511,59 +1679,10 @@ class Amb82ConfiguratorApp:
         self.clear_button.config(state=dependent_state)
         self.sd_browse_button.config(state=dependent_state)
         self.sd_up_button.config(state=dependent_state)
-        self.oat_start_button.config(state=dependent_state)
+        # self.oat_start_button.config(state=dependent_state)  # Removed: OAT UI no longer present
         self.control_send_button.config(state=dependent_state)
 
-    def on_oat_start(self) -> None:
-        self._set_status("OAT", "IN PROGRESS", "validating OAT target")
-        if not self.connected:
-            self._set_status("OAT", "FAILED", "connect first")
-            messagebox.showwarning("OAT", "Click Connect first.")
-            return
-
-        server_ip = self.oat_server_ip.get().strip()
-        port_text = self.oat_server_port.get().strip()
-
-        if server_ip == "":
-            self._set_status("OAT", "FAILED", "server ip is empty")
-            messagebox.showwarning("OAT", "Server IP is required.")
-            return
-
-        if not port_text.isdigit():
-            self._set_status("OAT", "FAILED", "port must be numeric")
-            messagebox.showwarning("OAT", "Port must be numeric.")
-            return
-
-        port = int(port_text)
-        if port <= 0 or port > 65535:
-            self._set_status("OAT", "FAILED", "port out of range")
-            messagebox.showwarning("OAT", "Port must be in range 1-65535.")
-            return
-
-        command = f"OAT={server_ip}:{port}"
-        self._set_status("OAT", "IN PROGRESS", f"sending {command}")
-        try:
-            response = self._send_command(command, "OAT")
-        except socket.timeout:
-            self._set_status("OAT", "FAILED", "timeout while waiting for board")
-            messagebox.showerror("OAT", "No TCP response from board during OAT trigger.")
-            return
-        except OSError as exc:
-            self._set_status("OAT", "FAILED", f"network error: {exc}")
-            messagebox.showerror("OAT", f"Network error: {exc}")
-            return
-        except ValueError as exc:
-            self._set_status("OAT", "FAILED", str(exc))
-            messagebox.showwarning("OAT", str(exc))
-            return
-
-        normalized = response.strip().upper()
-        if normalized in ("OAT:STARTED", "OAT:ACTIVE"):
-            self._set_status("OAT", "PASS", response)
-            messagebox.showinfo("OAT", f"Board response: {response}")
-        else:
-            self._set_status("OAT", "FAILED", f"board response: {response}")
-            messagebox.showerror("OAT", f"Unexpected board response: {response}")
+        # OAT UI and status handling removed
 
     def _update_control_payload_state(self) -> None:
         selected_command = self.control_command.get().strip()
@@ -1635,10 +1754,6 @@ class Amb82ConfiguratorApp:
         else:
             self._set_status("Control", "PASS", f"board response: {display_response}")
 
-    def on_oat_use_defaults(self) -> None:
-        self.oat_server_ip.set("192.168.3.14")
-        self.oat_server_port.set("3000")
-        self._set_status("OAT", "PASS", "default OAT target applied")
 
     def _get_network_settings(self) -> tuple[str, int, float, int]:
         ip = self.board_ip.get().strip()

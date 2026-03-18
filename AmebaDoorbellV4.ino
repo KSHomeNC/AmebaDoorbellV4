@@ -91,7 +91,6 @@ bool connectWithProvisionedWiFi(unsigned long timeoutMs);
 void cameraReleaseFromCaller();
 
 void consoleCommandHandler(String input);
-bool runFirmwareUpgrade(const String& triggerCommand);
 void setUpgradeLedBlinkingRed();
 void setUpgradeLedSolidRed();
 bool parseOatCommand(const String& triggerCommand, String& serverIp, int& serverPort);
@@ -503,8 +502,12 @@ unsigned char fileRedBuf[FILE_RD_BUF_SIZE];
 #define FILE_RD_CHUNK_SIZE 1024
 unsigned char fileReadChunkBuf[FILE_RD_CHUNK_SIZE];
 
+  static String fw_file_name = "";
+  static long fw_file_size = 0;
+  static long fw_bytes_written = 0;
+  static int fw_expected_chunk = 0;
+
 void consoleCommandHandler(String input){
- 
   input.trim();
   String upperInput = input;
   upperInput.toUpperCase();
@@ -543,6 +546,11 @@ void consoleCommandHandler(String input){
       consolenet.sendResponse("OK", 3);
       //facerecog.removeFace(name);
   }
+  else if(input.startsWith(String("DIR"))){
+    String path = input.substring(4);
+    int len= getDirList(path, &dirBuff[0], 512);
+    consolenet.sendResponse(&dirBuff[0], len);
+  }
   else if (input == "OTA" || input == "OAT" || input.startsWith(String("OTA=")) || input.startsWith(String("OAT="))) {
     if (!fwUpgradeActive) {
       fwUpgradeTriggerCommand = input;
@@ -551,11 +559,64 @@ void consoleCommandHandler(String input){
     } else {
       consolenet.sendResponse("OAT:ACTIVE", 10);
     }
-  }
-  else if(input.startsWith(String("DIR"))){
-    String path = input.substring(4);    
-    int len= getDirList(path, &dirBuff[0], 512);    
-    consolenet.sendResponse(&dirBuff[0], len);    
+  } // Firmware upgrade protocol:Start
+  else if (input.startsWith(String("FWSTART="))) {
+    String payload = input.substring(8);
+    int sep = payload.indexOf('|');
+    if (sep <= 0) {
+      consolenet.sendResponse("NOK", 3);
+      return;
+    }
+    fw_file_name = payload.substring(0, sep);
+    fw_file_size = payload.substring(sep + 1).toInt();
+    fw_bytes_written = 0;
+    fw_expected_chunk = 0;
+    // Remove any existing file
+    fileRemove(fw_file_name);
+    if(startFWFileTransfer(fw_file_name, fw_file_size)) {
+      setUpgradeLedBlinkingRed();
+      consolenet.sendResponse("OK", 2);
+    } else {
+      consolenet.sendResponse("NOK", 3);
+    }
+    return;
+  } // Firmware upgrade protocol:Write chunk 
+  else if(input.startsWith(String("FWRITE="))){
+    String payload = input.substring(7);
+    int sep1 = payload.indexOf('|');
+    int sep2 = payload.indexOf('|', sep1 + 1);
+    if (sep1 < 0 || sep2 < 0) {
+      consolenet.sendResponse("NOK1", 4); // Malformed command
+      return;
+    }
+    int chunk_id = payload.substring(0, sep1).toInt();
+    int dataLen = payload.substring(sep1 + 1, sep2).toInt();
+    if (dataLen <= 0 || dataLen > FILE_RD_CHUNK_SIZE) {
+      consolenet.sendResponse("NOK2", 4); // Invalid dataLen
+      return;
+    }
+    // Only accept the expected chunk
+    if (chunk_id != fw_expected_chunk) {
+      consolenet.sendResponse("NOK3", 4); // Unexpected chunk id
+      return;
+    }
+    // At this point, fileReadChunkBuf is already filled with binary data by the TCP handler
+    int written = fwFileWrite((const char*)fileReadChunkBuf, dataLen);
+    Serial.print("written = ");
+    Serial.println(written);
+    Serial.print("expected dataLen = ");
+    Serial.println(dataLen);
+    if ((unsigned int)written != (unsigned int)dataLen) {
+      consolenet.sendResponse("NOK5", 4); // Write failed
+      return;
+    }
+    fw_bytes_written += dataLen;
+    fw_expected_chunk++;
+    // Check if file transfer is completed
+    if ((unsigned long)fw_bytes_written >= (unsigned long)fw_file_size) {
+      fwFileCompleted();
+    }
+    consolenet.sendResponse("OK", 2);
   }
   else if(input.startsWith(String("FREADR="))){
     String payload = input.substring(7);
@@ -747,8 +808,9 @@ void fwUpdateTask(void *param){
 
     Serial.println("OAT mode active. LED blinks red during upgrade.");
 
-    const String triggerCommand = fwUpgradeTriggerCommand;
-    bool upgradeCompleted = runFirmwareUpgrade(triggerCommand);
+    //const String triggerCommand = fwUpgradeTriggerCommand;
+    //bool upgradeCompleted = runFirmwareUpgrade(triggerCommand);
+      bool upgradeCompleted = runFirmwareUpgrade();
 
     if (upgradeCompleted) {
       setUpgradeLedSolidRed();
@@ -795,6 +857,7 @@ void setUpgradeLedSolidRed(){
   ledManager.setNextPatternSingle(RED, &redOn);
 }
 
+#if 0
 bool __attribute__((weak)) runFirmwareUpgrade(const String& triggerCommand){
   String serverIp;
   int serverPort = 0;
@@ -841,7 +904,7 @@ bool __attribute__((weak)) runFirmwareUpgrade(const String& triggerCommand){
 
   return completed;
 }
-
+#endif 
 bool parseOatCommand(const String& triggerCommand, String& serverIp, int& serverPort){
   serverIp = "192.168.3.14";
   serverPort = 3000;
