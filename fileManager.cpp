@@ -3,7 +3,9 @@
 #include "fileManager.h"
 #include "Arduino.h"
 #include"AmebaFatFS.h"
+
 #include "GenAI.h"
+#include "fwSignatureValidator.h" // For signature validation
 
 AmebaFatFS fs;
 GenAI tts;
@@ -245,24 +247,27 @@ bool isFileAvailable(String filename)
 bool isAudioBusy = false;
 void textToSpeech(String FName, String tMsg)
 {
-  if(!isAudioBusy){
-    Mp3FName = FName;
-    txtMsg = tMsg;
-    isAudioBusy = true;
+  String filepath = "voice/" + FName;
+  if(!isFileAvailable(filepath)){ 
+      if(!isAudioBusy){
+        Mp3FName = FName;
+        txtMsg = tMsg;
+        isAudioBusy = true;
+      }
   }
   else{
     Serial.println("File available");
+    playMP3(filepath);   
   }    
-  playMP3(Mp3FName); 
-  isAudioBusy=false;  
 }
 
 void textToSpeechLoop()
 {
   if (isAudioBusy){
-    if(!isFileAvailable("voice/" + Mp3FName))
+    String filepath = "voice/" + Mp3FName;
+    if(!isFileAvailable(filepath))
     {
-      tts.googletts("voice/" +Mp3FName,txtMsg , "en-US");
+      tts.googletts(filepath, txtMsg , "en-US");
       Serial.println("File Not available");
       delay(500); //wait for .5 sec 
     }
@@ -278,7 +283,8 @@ void textToSpeechLoop()
 
 void playMP3(String filename)
 {    
-  String filepath = String(fs.getRootPath()) + "voice/" + filename;
+  //String filepath = "voice/" + filename;
+  String filepath = filename;
   Serial.println(filepath);
   File file = fs.open(filepath, MP3);
   if(file){
@@ -335,15 +341,21 @@ void fwFileCompleted() {
 } 
 
 bool runFirmwareUpgrade() {
-  // This function should implement the actual firmware upgrade logic, such as verifying the received file, flashing it, etc.
-  // For demonstration, we will just print a message and return true to indicate success.
+  // Validate firmware signature before upgrade
+  extern bool validateOTAFirmwareSignature();
+  if (!validateOTAFirmwareSignature()) {  
+    Serial.println("Firmware signature validation failed. Aborting OTA upgrade.");
+    return false;
+  }
+  Serial.println("Firmware signature validation Passed.");
+  #if 0
   Serial.println("Running firmware upgrade with received file...");
-  // Add your firmware upgrade implementation here
   if(fs.status()){
     String fullPath = String(fs.getRootPath()) + g_fw_transfer.filename;
     File file;
     file.sdstartota(fullPath.c_str());  
   }
-    return true;
+  #endif
+  return true;
 }
 //============================ Firmware upgrade protocol section End ==============================

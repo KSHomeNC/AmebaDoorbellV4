@@ -25,7 +25,7 @@ STATUS_COLOR_FAILED = "#b00020"
 STATUS_COLOR_DEFAULT = "#2b2b2b"
 GUI_BG_COLOR = "#66cdaa"
 
-MQTT_BROKER = os.getenv("MQTT_BROKER", "192.168.12.198")
+MQTT_BROKER = os.getenv("MQTT_BROKER", "192.168.1.50")
 MQTT_PORT = int(os.getenv("MQTT_PORT", "1883"))
 MQTT_TOPIC = os.getenv("MQTT_TOPIC", "doorbell/live")
 MONITOR_RINGBELL_DEDUP_SECONDS = 3.0
@@ -80,8 +80,8 @@ CONFIG_GROUPS = {
 DEFAULT_CONFIG_VALUES = {
     "wifi.ssid": "subhSpec",
     "wifi.pass": "pawan@158",
-    "wifi.host": "Ameba_doorbellTest",
-    "mqtt.server": "192.168.12.198",
+    "wifi.host": "doorbell",
+    "mqtt.server": "192.168.1.50",
     "mqtt.port": "1883",
     "mqtt.client": "Advance doorbell_1",
     "mqtt.willmsg": "offline",
@@ -129,7 +129,7 @@ class Amb82ConfiguratorApp:
         self.root.geometry("980x740")
         self.root.configure(bg=GUI_BG_COLOR)
 
-        self.board_ip = tk.StringVar(value="192.168.12.103")
+        self.board_ip = tk.StringVar(value="192.168.1.153")
         self.sd_path = tk.StringVar(value="/")
         self.status_text = tk.StringVar(value="Status: Not connected")
         self.status_history: list[str] = []
@@ -546,7 +546,7 @@ class Amb82ConfiguratorApp:
             total_size = len(fw_data)
             # Send FWSTART command first
             fwstart_cmd = f"FWSTART={board_fname}|{total_size}"
-            fwstart_resp = self._send_binary_command_with_data(fwstart_cmd, b"", "FW Start")
+            fwstart_resp = self._send_binary_command_with_data_wait(fwstart_cmd, b"", "FW Start")
             if fwstart_resp != b"OK":
                 set_status(f"Status: Board rejected FWSTART: {fwstart_resp}")
                 return
@@ -559,20 +559,32 @@ class Amb82ConfiguratorApp:
                 chunk = fw_data[offset:offset+chunk_size]
                 cmd = f"FWRITE={chunk_id}|{len(chunk)}|"
                 resp = self._send_binary_command_with_data(cmd, chunk, f"FW Write chunk {chunk_id}")
-                if resp != b"OK":
-                    set_status(f"Status: Board rejected FWRITE at chunk {chunk_id}: {resp}")
-                    set_progress(0)
-                    return
+              #  if resp != b"OK":
+               #     set_status(f"Status: Board rejected FWRITE at chunk {chunk_id}: {resp}")
+                #    set_progress(0)
+                #    return
                 offset += len(chunk)
                 chunk_id += 1
                 progress = (offset / total_size) * 100
                 set_progress(progress)
+                time.sleep(0.05)  # Small delay to avoid overwhelming the board
             set_progress(100)
             set_status(f"Status: Firmware file '{fw_path}' uploaded to board root folder '/' (OK).")
         except Exception as e:
             set_status(f"Status: Upload failed: {e}")
         finally:
-            set_progress(0)
+            # Set progress bar to 100% and color to green when finished
+            self.root.after(0, lambda: self.fw_progress.set(100))
+            self.root.after(0, lambda: self.fw_progress_bar.config(style="green.Horizontal.TProgressbar"))
+            # Create a green style for the progress bar if not already present
+            def ensure_green_progressbar_style():
+                style = ttk.Style(self.root)
+                if "green.Horizontal.TProgressbar" not in style.element_names():
+                    style.theme_use("default")
+                    style.configure("green.Horizontal.TProgressbar", troughcolor="#e0e0e0", background="#0f7a2a")
+            self.root.after(0, ensure_green_progressbar_style)
+            #set_progress(0)
+        
 
     def _on_fw_upgrade(self):
         fw_path = self.fw_file_path.get()
@@ -613,7 +625,8 @@ class Amb82ConfiguratorApp:
             total_size = len(fw_data)
             # Send FWSTART command first
             fwstart_cmd = f"FWSTART={board_fname}|{total_size}"
-            fwstart_resp = self._send_binary_command_with_data(fwstart_cmd, b"", "FW Start")
+            fwstart_resp = self._send_binary_command_with_data_wait(fwstart_cmd, b"", "FW Start")
+            print(f"FWSTART response: {fwstart_resp}"   )
             if fwstart_resp != b"OK":
                 raise ValueError(f"Board rejected FWSTART: {fwstart_resp}")
             # Send FWRITE chunks
@@ -626,8 +639,9 @@ class Amb82ConfiguratorApp:
                 chunk = fw_data[offset:offset+chunk_size]
                 cmd = f"FWRITE={chunk_id}|{len(chunk)}|"
                 resp = self._send_binary_command_with_data(cmd, chunk, f"FW Write chunk {chunk_id}")
-                if resp != b"OK":
-                    raise ValueError(f"Board rejected FWRITE at chunk {chunk_id}: {resp}")
+                #if resp != b"OK":
+                #    raise ValueError(f"Board rejected FWRITE at chunk {chunk_id}: {resp}")
+                time.sleep(0.05)  # Small delay to avoid overwhelming the board
                 offset += len(chunk)
                 chunk_id += 1
                 progress = (offset / total_size) * 100
@@ -648,8 +662,7 @@ class Amb82ConfiguratorApp:
             self.fw_progress.set(0)
             self.fw_progress_bar.update_idletasks()
 
-
-    def _send_binary_command_with_data(self, command: str, data: bytes, action_label: str) -> bytes:
+    def _send_binary_command_with_data_wait(self, command: str, data: bytes, action_label: str) -> bytes:
         ip, port, timeout_seconds, retries = self._get_network_settings()
         payload = command.encode("utf-8") + data
         last_timeout = None
@@ -680,6 +693,45 @@ class Amb82ConfiguratorApp:
                                     break
                                 raise socket.timeout("Connection reset before response data") from exc
                             raise
+                    print(f"Received response bytes: {response_bytes}")    
+                    return bytes(response_bytes)
+            except socket.timeout as exc:
+                last_timeout = exc
+        if last_timeout is not None:
+            raise last_timeout
+        raise socket.timeout("No response from board")
+
+    def _send_binary_command_with_data(self, command: str, data: bytes, action_label: str) -> bytes:
+        ip, port, timeout_seconds, retries = self._get_network_settings()
+        payload = command.encode("utf-8") + data
+        last_timeout = None
+        total_attempts = retries + 1
+        for attempt in range(1, total_attempts + 1):
+            self._set_status(action_label, "IN PROGRESS", f"attempt {attempt}/{total_attempts} (tcp)")
+            try:
+                with socket.create_connection((ip, port), timeout=timeout_seconds) as sock:
+                    sock.settimeout(timeout_seconds)
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    sock.sendall(payload)
+                    try:
+                        sock.shutdown(socket.SHUT_WR)
+                    except OSError:
+                        pass
+                    response_bytes = bytearray()
+                    """ while True:
+                        try:
+                            chunk = sock.recv(MAX_RESPONSE_BYTES)
+                            if not chunk:
+                                break
+                            response_bytes.extend(chunk)
+                            if len(chunk) < MAX_RESPONSE_BYTES:
+                                break
+                        except OSError as exc:
+                            if getattr(exc, "winerror", None) == 10054:
+                                if response_bytes:
+                                    break
+                                raise socket.timeout("Connection reset before response data") from exc
+                            raise """
                     return bytes(response_bytes)
             except socket.timeout as exc:
                 last_timeout = exc

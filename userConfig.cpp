@@ -83,6 +83,41 @@ struct UserConfigFlashBlob {
   uint32_t checksum;
 };
 
+static bool readBlobFromAddress(uint32_t flashBase, UserConfigFlashBlob& outBlob)
+{
+  UserConfigFlashBlob blob;
+  memset(&blob, 0, sizeof(blob));
+
+  FlashMemory.begin(flashBase, USER_CONFIG_FLASH_REGION_SIZE);
+  FlashMemory.read(USER_CONFIG_FLASH_OFFSET);
+
+  if (FlashMemory.buf == NULL || FlashMemory.buf_size < sizeof(blob)) {
+    FlashMemory.end();
+    return false;
+  }
+
+  memcpy(&blob, FlashMemory.buf, sizeof(blob));
+  FlashMemory.end();
+
+  if (blob.magic != USER_CONFIG_MAGIC) {
+    return false;
+  }
+  if (blob.config.version != USER_CONFIG_VERSION) {
+    return false;
+  }
+
+  uint32_t expectedChecksum = 0;
+  for (size_t index = 0; index < sizeof(blob.config); index++) {
+    expectedChecksum = (expectedChecksum << 5) - expectedChecksum + ((const uint8_t*)&blob.config)[index];
+  }
+  if (blob.checksum != expectedChecksum) {
+    return false;
+  }
+
+  outBlob = blob;
+  return true;
+}
+
 static_assert(sizeof(UserConfigFlashBlob) <= USER_CONFIG_FLASH_REGION_SIZE, "USER_CONFIG_FLASH_REGION_SIZE is too small for UserConfigFlashBlob");
 static_assert((USER_CONFIG_FLASH_OFFSET + sizeof(UserConfigFlashBlob)) <= USER_CONFIG_FLASH_REGION_SIZE, "USER_CONFIG_FLASH_OFFSET + blob size exceeds USER_CONFIG_FLASH_REGION_SIZE");
 
@@ -102,32 +137,21 @@ bool UserConfigService::readBlobFromFlash()
   UserConfigFlashBlob blob;
   memset(&blob, 0, sizeof(blob));
 
-  FlashMemory.begin(USER_CONFIG_FLASH_BASE, USER_CONFIG_FLASH_REGION_SIZE);
-  FlashMemory.read(USER_CONFIG_FLASH_OFFSET);
-
-  if (FlashMemory.buf == NULL || FlashMemory.buf_size < sizeof(blob)) {
-    FlashMemory.end();
-    return false;
+  if (readBlobFromAddress(USER_CONFIG_FLASH_BASE, blob)) {
+    currentConfig = blob.config;
+    enforceStringTerminators(currentConfig);
+    return true;
   }
 
-  memcpy(&blob, FlashMemory.buf, sizeof(blob));
-  FlashMemory.end();
-
-  if (blob.magic != USER_CONFIG_MAGIC) {
-    return false;
-  }
-  if (blob.config.version != USER_CONFIG_VERSION) {
-    return false;
+  if (USER_CONFIG_LEGACY_FLASH_BASE != USER_CONFIG_FLASH_BASE && readBlobFromAddress(USER_CONFIG_LEGACY_FLASH_BASE, blob)) {
+    currentConfig = blob.config;
+    enforceStringTerminators(currentConfig);
+    Serial.println("CFG: legacy flash config found, migrating to dedicated sector");
+    saveToFlash();
+    return true;
   }
 
-  uint32_t expectedChecksum = calculateChecksum((const uint8_t*)&blob.config, sizeof(blob.config));
-  if (blob.checksum != expectedChecksum) {
-    return false;
-  }
-
-  currentConfig = blob.config;
-  enforceStringTerminators(currentConfig);
-  return true;
+  return false;
 }
 
 bool UserConfigService::writeBlobToFlash()
@@ -182,7 +206,7 @@ void UserConfigService::setDefaultUserConfig()
   safeCopy(currentConfig.network.password, sizeof(currentConfig.network.password), "pawan@158");
   safeCopy(currentConfig.network.hostName, sizeof(currentConfig.network.hostName), "Ameba_doorbellTest");
 
-  safeCopy(currentConfig.mqtt.server, sizeof(currentConfig.mqtt.server), "192.168.12.198");
+  safeCopy(currentConfig.mqtt.server, sizeof(currentConfig.mqtt.server), "192.168.12.50");
   currentConfig.mqtt.port = 1883;
   safeCopy(currentConfig.mqtt.clientId, sizeof(currentConfig.mqtt.clientId), "Advance doorbell_1");
   safeCopy(currentConfig.mqtt.willMessage, sizeof(currentConfig.mqtt.willMessage), "offline");

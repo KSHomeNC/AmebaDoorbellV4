@@ -12,6 +12,9 @@ Flash region can be customized in [userConfig.h](userConfig.h):
 - USER_CONFIG_FLASH_REGION_SIZE
 - USER_CONFIG_FLASH_OFFSET
 
+Current default location is a dedicated 4KB user-data sector at `0xF0E000` (inside AMB82 `USER_DATA_BASE` area) to avoid overlap with FW/FS mapped regions.
+Older config location (`0xFDF000`) is read once for migration and then rewritten to the dedicated sector.
+
 ### Console commands
 
 - `CFGREAD`
@@ -110,6 +113,79 @@ Windows double-click launcher:
 ```powershell
 run_configurator.bat
 ```
+
+Linux / Raspberry Pi launcher:
+
+```bash
+chmod +x run_configurator.sh
+./run_configurator.sh
+```
+
+`run_configurator.bat` now auto-uses `.venv\Scripts\python.exe` when available, so manual activation is not required.
+`run_configurator.sh` auto-uses `.venv/bin/python`; if `.venv` is missing, it auto-creates it and installs required Python packages.
+
+One-time setup for `.venv` (Command Prompt):
+
+```powershell
+python -m venv .venv
+.venv\Scripts\python -m pip install pillow numpy opencv-python paho-mqtt
+```
+
+Optional manual activation (current terminal session only):
+
+```powershell
+.venv\Scripts\activate
+```
+
+### Build single-file Windows executable
+
+From this folder, run:
+
+```powershell
+build_exe.bat
+```
+
+`build_exe.bat` auto-uses `.venv\\Scripts\\python.exe`; if `.venv` does not exist, it auto-creates it using `py` or `python` from PATH.
+
+To remove generated build artifacts before/after a build:
+
+```powershell
+clean_build.bat
+```
+
+Output:
+
+- `dist/amb82_configurator.exe`
+
+Notes:
+
+- The executable is portable for Windows machines (Python not required on target).
+- For macOS/Linux, build on that OS to generate native executables.
+
+### Build on Raspberry Pi (Linux ARM)
+
+On Raspberry Pi, build a native executable (Windows `.exe` is not supported on Pi):
+
+```bash
+sudo apt update
+sudo apt install -y python3-venv python3-pip python3-tk
+./build_pi.sh
+```
+
+Output:
+
+- `dist/amb82_configurator`
+
+Run:
+
+```bash
+./dist/amb82_configurator
+```
+
+Notes:
+
+- `build_pi.sh` auto-creates and uses `.venv`.
+- GUI requires a desktop/X display (local desktop, VNC, or X11 forwarding).
 
 ### Usage
 

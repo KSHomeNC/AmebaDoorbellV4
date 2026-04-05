@@ -1,7 +1,13 @@
 @echo off
 setlocal
 
-set SCRIPT_DIR=%~dp0
+set "SCRIPT_DIR=%~dp0"
+set "VENV_PYTHON=%SCRIPT_DIR%.venv\Scripts\python.exe"
+
+if exist "%VENV_PYTHON%" (
+  "%VENV_PYTHON%" "%SCRIPT_DIR%amb82_configurator.py"
+  goto :eof
+)
 
 where py >nul 2>nul
 if %ERRORLEVEL% EQU 0 (

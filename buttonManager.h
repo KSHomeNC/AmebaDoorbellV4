@@ -1,7 +1,13 @@
 #ifndef __BUTTON_MANAGER__
 #define __BUTTON_MANAGER__
 
-#define BUTTON_PIN 19 //Doorbell button
+#include"hwConf.h"
+
+#ifndef KSHOME_OLD_HW_BOARD
+  #define BUTTON_PIN 19 //Doorbell button
+#else
+  #define BUTTON_PIN 22 // Doorbel button
+#endif 
 #define BTN_CNFG    18 // Start Configuration
 #define BTN_FW      5  // FW update
 #define PIR_IN      3 // PIR sensor input

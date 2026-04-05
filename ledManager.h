@@ -1,10 +1,17 @@
 #ifndef __LED_MANAGER__
 #define __LED_MANAGER__
 
-#define RED_LED_PIN 20
-#define GREEN_LED_PIN 21
-#define BLUE_LED_PIN 22
+#include"hwConf.h"
 
+#ifndef KSHOME_OLD_HW_BOARD
+  #define RED_LED_PIN 20
+  #define GREEN_LED_PIN 21
+  #define BLUE_LED_PIN 22
+#else
+  #define RED_LED_PIN 19
+  #define GREEN_LED_PIN 20
+  #define BLUE_LED_PIN 21
+#endif 
 
 #define MAX_LEDS 3 // blue, green, red
 /*

@@ -258,7 +258,7 @@ void MQTTManager::begin(const UserConfig& config) {
   client.setPublishQos(1);
   Serial.print("mqtt QoS level");
   Serial.println(client.setPublishQos(1));
-  reconnect();
+  //reconnect();
 }
 
 
@@ -271,14 +271,14 @@ bool MQTTManager::reconnect() {
   Serial.print("Attempting MQTT connection...");
 
   const char* mqttClientId = runtimeConfig.mqtt.clientId;
-  if (hasDerivedClientId) {
+  if ((mqttClientId == nullptr || mqttClientId[0] == '\0') && hasDerivedClientId) {
     mqttClientId = derivedClientId;
   }
   strncpy(activeClientId, mqttClientId, sizeof(activeClientId) - 1);
   activeClientId[sizeof(activeClientId) - 1] = '\0';
   
   // Attempt to connect (this will block for 'SocketTimeout' if broker is down)
-  if (client.connect(mqttClientId, runtimeConfig.mqtt.topics.willTopic, 1, true, runtimeConfig.mqtt.willMessage)) {
+  if (client.connect(mqttClientId, runtimeConfig.mqtt.topics.willTopic, 1, false, runtimeConfig.mqtt.willMessage)) {
     Serial.println("connected");
 
     logMqttTopics(runtimeConfig);
@@ -300,6 +300,9 @@ bool MQTTManager::reconnect() {
 const char* MQTTManager::getEffectiveClientId() const {
   if (activeClientId[0] != '\0') {
     return activeClientId;
+  }
+  if (runtimeConfig.mqtt.clientId[0] != '\0') {
+    return runtimeConfig.mqtt.clientId;
   }
   if (hasDerivedClientId) {
     return derivedClientId;

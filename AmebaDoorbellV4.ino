@@ -512,7 +512,7 @@ void consoleCommandHandler(String input){
   String upperInput = input;
   upperInput.toUpperCase();
   if (upperInput == "CFGREAD" || upperInput == "CFREAD") {
-      String response = UserConfigService::instance().getConfigAsText(mqttManager.getEffectiveClientId());
+      String response = UserConfigService::instance().getConfigAsText();
       consolenet.sendResponse((char*)response.c_str(), response.length());
   }
   else if (upperInput == "CFGWRITE") {
@@ -764,6 +764,7 @@ void ledManagerTask(void *param){
 }
 void mqttManagerTask(void *param){
   (void)param;
+  mqttManager.reconnect();
   while(true){
     mqttManager.loop();
     vTaskDelay(10/portTICK_PERIOD_MS);
@@ -955,7 +956,7 @@ void buttonMangerTask(void *param){
   while(true){
    if (buttonManager.isButtonPressed()) {      
       ledManager.setNextPatternMultiple(30000); // for 30 sec
-      cameraReStart();     
+      cameraReStart();             
       char tmpBuf[96] = {0};
       rstpLink.toCharArray(tmpBuf, sizeof(tmpBuf));
       // Publish MQTT message
@@ -982,6 +983,7 @@ void buttonMangerTask(void *param){
       }
       else{
         wdtStart(60000); // reboot after 1 minute
+        
       }
       skipWdtRefresh = true;     
       break; // exit from loop

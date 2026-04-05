@@ -1,15 +1,48 @@
+# Python cache
 __pycache__/
 *.pyc
+*.pyo
+*.pyd
+.Python
 
-# Arduino / embedded build artifacts
+# PyInstaller / Build artifacts
+dist/
 build/
-*.elf
-*.bin
-*.hex
-*.map
+*.spec
+*.egg-info/
 
 # Python virtual environments
 venv/
 .venv/
 env/
 .env/
+pip-log.txt
+pip-delete-this-directory.txt
+
+# IDE
+.vscode/
+.idea/
+*.code-workspace
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Arduino / Embedded build artifacts
+build/
+*.elf
+*.bin
+*.hex
+*.map
+
+# Temporary files
+temp/
+tmp/
+*.tmp
+*.log
+
+# KshomeApp specific
+KshomeApp/.venv/
+KshomeApp/__pycache__/
+KshomeApp/build/
+KshomeApp/dist/

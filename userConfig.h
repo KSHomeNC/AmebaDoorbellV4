@@ -6,8 +6,15 @@
 #define USER_CONFIG_MAGIC 0xA4DB2026UL
 #define USER_CONFIG_VERSION 3
 
+// AMB82 common flash map (16MB default):
+// - USER_DATA_BASE ............... 0xF00000
+// - Reserved system/user-data .... 0xF00000 ~ 0xF0DFFF
+// - Free user-data sectors ....... 0xF0E000 ~ 0xF0FFFF
+// - TUNING_IQ_FW starts .......... 0xF10000
+// Keep config in 0xF0E000 (4KB) to avoid overlap with FW/FS regions.
+
 #ifndef USER_CONFIG_FLASH_BASE
-#define USER_CONFIG_FLASH_BASE 0xFDF000
+#define USER_CONFIG_FLASH_BASE 0xF0E000
 #endif
 
 #ifndef USER_CONFIG_FLASH_REGION_SIZE
@@ -16,6 +23,12 @@
 
 #ifndef USER_CONFIG_FLASH_OFFSET
 #define USER_CONFIG_FLASH_OFFSET 0
+#endif
+
+// Previous location used by older builds (in NOR FS area).
+// Kept for one-time migration read only.
+#ifndef USER_CONFIG_LEGACY_FLASH_BASE
+#define USER_CONFIG_LEGACY_FLASH_BASE 0xFDF000
 #endif
 
 struct NetworkUserConfig {
