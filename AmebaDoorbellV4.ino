@@ -33,7 +33,7 @@ LEDManager ledManager;
 ButtonManager buttonManager(BUTTON_PIN);
 MQTTManager mqttManager;
 
-String FW_VERSION = "4.1.002";
+String FW_VERSION = "4.2.000";
 WDT wdt(AON_WDT_Enable);
 #define CHANNEL 0
 // Default preset configurations for each video channel:
